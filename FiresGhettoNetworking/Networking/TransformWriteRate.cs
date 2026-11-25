@@ -185,15 +185,19 @@ namespace FiresGhettoNetworkMod
         /// by clients.
         /// </summary>
         // Attached / detached by ZSyncHookGate (only while one of its three features can act), not by PatchAll.
+        private static Unity.Profiling.ProfilerMarker s_pm_OwnerSyncPre; private static bool s_pm_OwnerSyncPre_ok;   // [fgn] 11-22 ([lead]): C1 row in non-deep captures
         public static bool OwnerSync_Prefix(ZSyncTransform __instance, Rigidbody ___m_body, ZNetView ___m_nview, bool ___m_wasOwner)
         {
-            if (ServerAuthorityPatches.TryRescueBelowKillPlane(__instance, ___m_body)) return false;
-            if (HoldBack(__instance)) return false;
-            if (IdleCreatureDeadband.Skip(__instance, ___m_body, ___m_nview, ___m_wasOwner)) return false;   // 1.6.85 (row 38): idle creature jitter under 2 cm / 1 deg
-            if (FloaterSkip(__instance, ___m_nview, ___m_wasOwner)) return false;   // 1.6.89 N27b: floating loot under 10 cm / 5 deg, 2 s heartbeat
-            // Vanilla's write goes ahead: a moved player position is stamped for other players' Remote Motion.
-            RemoteMotion.Stamp(__instance, ___m_nview, ___m_body);
-            return true;
+            using (FgnPm.Auto(ref s_pm_OwnerSyncPre, ref s_pm_OwnerSyncPre_ok, "FGN TransformWriteRate.OwnerSync_Prefix"))
+            {
+                if (ServerAuthorityPatches.TryRescueBelowKillPlane(__instance, ___m_body)) return false;
+                if (HoldBack(__instance)) return false;
+                if (IdleCreatureDeadband.Skip(__instance, ___m_body, ___m_nview, ___m_wasOwner)) return false;   // 1.6.85 (row 38): idle creature jitter under 2 cm / 1 deg
+                if (FloaterSkip(__instance, ___m_nview, ___m_wasOwner)) return false;   // 1.6.89 N27b: floating loot under 10 cm / 5 deg, 2 s heartbeat
+                // Vanilla's write goes ahead: a moved player position is stamped for other players' Remote Motion.
+                RemoteMotion.Stamp(__instance, ___m_nview, ___m_body);
+                return true;
+            }
         }
 
         /// <summary>True when this object has already written within its allowance and vanilla's write should be skipped.</summary>

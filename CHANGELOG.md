@@ -1,3 +1,11 @@
+Requires Valheim 1.0.30 or newer.
+
+## 1.6.112
+
+Requires Valheim 1.0.30 or newer. On an older Valheim, stay on 1.6.109.
+
+- Updated for Valheim 1.0.30.
+- New settings files log only warnings and errors (set Log Level higher to see more). A saved setting is never changed.
 ## 1.6.109
 
 ### Fixed

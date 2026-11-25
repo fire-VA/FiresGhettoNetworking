@@ -1,3 +1,5 @@
+Requires Valheim 1.0.30 or newer.
+
 # Fires Ghetto Networking
 
 ## What's new in 1.6.106

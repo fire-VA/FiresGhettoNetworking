@@ -77,12 +77,22 @@ namespace FiresGhettoNetworkMod
             return Count(floats, vec3s, quats, ints, longs, strings, byteArrays);
         }
 
+        // 1.6.112 (Valheim 1.0.30): GetData hands FastIterableKeyValues (a struct with Count), GetSaveData still hands Lists
         private static BucketSnapshot SnapshotLiveBuckets(ZDOID uid)
         {
             ZDOExtraData.GetData(uid,
                 out var floats, out var vec3s, out var quats, out var ints,
                 out var longs, out var strings, out var byteArrays, out _);
-            return Count(floats, vec3s, quats, ints, longs, strings, byteArrays);
+            return new BucketSnapshot
+            {
+                Floats      = floats.Count,
+                Vector3s    = vec3s.Count,
+                Quaternions = quats.Count,
+                Ints        = ints.Count,
+                Longs       = longs.Count,
+                Strings     = strings.Count,
+                ByteArrays  = byteArrays.Count,
+            };
         }
 
         private static BucketSnapshot Count<TF, TV, TQ, TI, TL, TS, TB>(

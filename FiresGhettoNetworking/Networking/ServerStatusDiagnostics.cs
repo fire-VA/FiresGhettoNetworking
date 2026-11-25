@@ -68,6 +68,18 @@ namespace FiresGhettoNetworkMod
         public static void TryEmit()
         {
             if (ZNet.instance == null || !ZNet.instance.IsDedicated()) return;
+            if ((FiresGhettoNetworkMod.ConfigDiagnosticIntervalSec?.Value ?? DefaultIntervalSec) <= 0f)   // [fgn] 11-22 ([lead]): 0 = rollup off
+            {
+                // [2ic] 11-22: no line, but the window counters are still reset once a minute, so an int never wraps and a live 0 -> on starts from a fresh window
+                float offNow = Time.realtimeSinceStartup;
+                if (offNow >= s_nextEmitTime)
+                {
+                    ResetWindowCounters();
+                    s_lastEmitTime = offNow;
+                    s_nextEmitTime = offNow + DefaultIntervalSec;
+                }
+                return;
+            }
 
             float now = Time.realtimeSinceStartup;
             float interval = Mathf.Clamp(
