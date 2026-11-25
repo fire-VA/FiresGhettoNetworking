@@ -1,6 +1,7 @@
 ﻿using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -25,13 +26,14 @@ namespace FiresGhettoNetworkMod
         private static bool Prepare() => ConfigEnabled != null && ConfigEnabled.Value;
 
         [HarmonyPatch(typeof(ZDO), "Deserialize"), HarmonyPostfix]
-        private static void AfterDeserialize() { s_deserialize++; Tick(); }
+        private static void AfterDeserialize() { if (!Prepare()) return; s_deserialize++; Tick(); }   // 1.6.98: can be attached live; key off again = idle
 
+        private static ProfilerMarker s_pm_AscAfterSend; private static bool s_pm_AscAfterSend_ok;
         [HarmonyPatch(typeof(ZDOMan), "SendZDOs"), HarmonyPostfix]
-        private static void AfterSend() { s_send++; }
+        private static void AfterSend() { using (FgnPm.Auto(ref s_pm_AscAfterSend, ref s_pm_AscAfterSend_ok, "FGN AllocationSiteCensus.AfterSend")) { if (!Prepare()) return; s_send++; } }   // 1.6.98: key read per call
 
         [HarmonyPatch(typeof(ZRoutedRpc), "RPC_RoutedRPC"), HarmonyPostfix]
-        private static void AfterRouted() { s_routed++; Tick(); }
+        private static void AfterRouted() { if (!Prepare()) return; s_routed++; Tick(); }   // 1.6.98: key read per call
 
         private static void Tick()
         {

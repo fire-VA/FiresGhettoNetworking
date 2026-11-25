@@ -38,7 +38,10 @@ namespace FiresGhettoNetworkMod
         /// Simulation, so fixes-off + simulation-on would otherwise crash every fixed update.</summary>
         [HarmonyPatch(typeof(Ship), "UpdateSail")]
         [HarmonyPrefix]
-        public static bool UpdateSail_Prefix() => !IsDedicatedServer();
+        public static bool UpdateSail_Prefix() => UpdateSail_BuildOnlyGuard();   // 1.6.98 ([fgn] review): stays on the build, never the key (see above); the class is now always attached, so a server with the key off is protected too
+
+        /// <summary>The guard since 1.6.x: the build only, not the key. A dedicated server never runs sail visuals.</summary>
+        private static bool UpdateSail_BuildOnlyGuard() => !IsDedicatedServer();
 
         private static bool ShipFixesActive() =>
             FiresGhettoNetworkMod.ConfigEnableShipFixes.Value && IsDedicatedServer();

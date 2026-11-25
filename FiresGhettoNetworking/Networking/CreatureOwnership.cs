@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Text;
 using BepInEx.Configuration;
 using HarmonyLib;
@@ -19,9 +19,25 @@ namespace FiresGhettoNetworkMod
         // 1.6.84 ([fgn], Fire 11-09: "It should be configurable ... let vanilla ownership run or hand off to the lowest ping player"). Applies with Balance Creature Ownership on and
         // server-side creature ownership off. Vanilla = a fighting creature is never moved (as before). LowestPing = fights do not block the ping hand-off. FirstFighter = a creature in a fight
         // goes to the first player who hit it in that fight and stays there until the fight ends.
-        public enum FightMode { Vanilla, LowestPing, FirstFighter }
+        // 1.6.87 ([generator], round-2 N3, lead + [fgn] 11-10): FollowTarget = a creature in a fight goes to the player it is targeting. The target is
+        // read from TargetSync's keys on the ZDO (no new write): vanilla's haveTarget flag, "fgn_target_by" == the current owner (a live key, not one left
+        // by an earlier owner) and "fgn_target" -> that ZDO -> a Player's ZDO owner = the player's peer. Absent or stale key (owner without FGN): the
+        // FirstFighter rule. After a follow, the creature stays FollowHoldSeconds with its new owner, so two players trading aggro cannot flip it every pass.
+        public enum FightMode { Vanilla, LowestPing, FirstFighter, FollowTarget }
         public static ConfigEntry<FightMode> ConfigFightMode;
+        public static ConfigEntry<bool> ConfigRetryAfterSwing;   // 1.6.90 ([fgn], round-2 N4)
+        private const double RetryAfterSwingSeconds = 0.75;
+        public static ConfigEntry<bool> ConfigVerifyFollow;
         private static readonly Dictionary<ZDOID, Stamp> s_firstFighter = new Dictionary<ZDOID, Stamp>();
+        private const double FollowHoldSeconds = 6.0;
+        private const double FollowVerifySeconds = 2.0;
+        private static readonly Dictionary<ZDOID, double> s_followHoldEnds = new Dictionary<ZDOID, double>();
+        private struct FollowCheck { public ZDOID Id; public long Expected; public double At; }
+        private static readonly List<FollowCheck> s_followChecks = new List<FollowCheck>();
+        private static readonly KeyValuePair<int, int> s_targetKey = ZDO.GetHashZDOID(TargetSync.TargetKeyName);
+        private static readonly int s_targetWriterKey = TargetSync.WriterKeyName.GetStableHashCode();
+        private static readonly int s_playerPrefab = "Player".GetStableHashCode();
+        private static int c_followTarget, c_followFallback, c_followHeld, c_followOwnerIsTarget, c_followVerifyOk, c_followVerifyBad;
 
         internal static bool ServerOwnsCreatures;
 
@@ -33,6 +49,7 @@ namespace FiresGhettoNetworkMod
         private const double FightMemorySeconds = 6.0;
         private const double PendingSeconds = 5.0;
         private const double DeclinedCooldownSeconds = 6.0;
+        private static int s_swingRetries;   // 1.6.90 N4: refusals retried after 0.75 s (shown in the hand-off report)
         private const double ForwardHitsSeconds = 5.0;
         private const double PruneSeconds = 30.0;
         private const float FighterPingAllowanceMs = 250f;
@@ -90,13 +107,20 @@ namespace FiresGhettoNetworkMod
 
         public static void InitConfig(ConfigFile config)
         {
-            ConfigEnabled = config.Bind("10 - Server Authority", "Balance Creature Ownership", false,
+            ConfigEnabled = config.Bind("10 - Server Authority", "Balance Creature Ownership", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("Hands idle creatures to the nearby player with clearly lower ping; a creature in a fight is never moved."));
             ConfigPingMarginMs = config.Bind("10 - Server Authority", "Ownership Ping Margin", 40,
                 Cfg.Adv("How much lower (ms) a player's ping must be to take over an idle creature.",
                     new AcceptableValueRange<int>(10, 300)));
-            ConfigFightMode = config.Bind("10 - Server Authority", "Creature Ownership In Fights", FightMode.Vanilla,
-                Cfg.Adv("Who runs a creature that is fighting, with Balance Creature Ownership on and server-side creature ownership off. Vanilla: it stays with whoever has it. LowestPing: it may move to the nearby player with clearly lower ping, fight or not. FirstFighter: it moves to the first player who hit it and stays there until the fight ends."));
+            ConfigFightMode = config.Bind("10 - Server Authority", "Creature Ownership In Fights", /* on to test (Fire 11-10 12:00 PM; Fire 11-09: sim off = vanilla or lowest ping, the test decides) */ FightMode.Vanilla /* 1.6.91: OFF (vanilla) until a gate passes (Fire 11-11; was FollowTarget on to test) */,
+                Cfg.Adv("Who runs a creature that is fighting, with Balance Creature Ownership on and server-side creature ownership off. Vanilla: it stays with whoever has it. LowestPing: it may move to the nearby player with clearly lower ping, fight or not. FirstFighter: it moves to the first player who hit it and stays there until the fight ends. FollowTarget: it moves to the player it is attacking (at most once every 6 s; never mid-swing or staggered), so that player's own game runs it with no lag on its attacks."));
+            // 1.6.90 ([fgn], round-2 N4, lead 11-11): the owner refuses a hand-off while the creature is mid-swing or staggering (Veto). Vanilla attacks
+            // last well under a second, so instead of the 6 s cooldown for every refusal, those two retry after 0.75 s: the hand-off lands right after
+            // the swing ends, never during it (the owner's Veto still decides each try).
+            ConfigRetryAfterSwing = config.Bind("10 - Server Authority", "Retry Hand-off Right After A Swing", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
+                Cfg.Adv("When a creature's hand-off is refused because it is mid-attack or staggered, it is tried again 0.75 s later instead of 6 s, so it moves right after the swing ends (never during one)."));
+            ConfigVerifyFollow = config.Bind("10 - Server Authority", "Verify Follow Target", false,
+                Cfg.Adv("Testing aid for Creature Ownership In Fights = FollowTarget: 2 s after each hand-off to a creature's target, checks that the player got it and that its game still targets that player; the result is in the creature ownership report."));
         }
 
         internal static void OnNewConnection(ZNet __instance, ZNetPeer peer)
@@ -111,7 +135,7 @@ namespace FiresGhettoNetworkMod
         {
             s_owned.Clear();
             s_streaks.Clear();
-            s_lastHitBy.Clear(); s_firstFighter.Clear();
+            s_lastHitBy.Clear(); s_firstFighter.Clear(); s_followHoldEnds.Clear(); s_followChecks.Clear();
             s_pending.Clear();
             s_askedOwner.Clear();
             s_cooldowns.Clear();
@@ -155,7 +179,17 @@ namespace FiresGhettoNetworkMod
                 }
                 sb.Append(')');
             }
+            // 1.6.87 N3: FollowTarget census, only when that mode is in use or something was counted
+            if ((ConfigFightMode != null && ConfigFightMode.Value == FightMode.FollowTarget) || c_followTarget + c_followFallback + c_followHeld + c_followOwnerIsTarget > 0)
+            {
+                sb.Append("; follow target: ").Append(c_followTarget).Append(" handed to their target, ").Append(c_followHeld).Append(" kept by the 6 s follow hold, ")
+                  .Append(c_followOwnerIsTarget).Append(" already run by their target, ").Append(c_followFallback).Append(" target unknown (first-fighter rule)");
+                if (ConfigVerifyFollow != null && ConfigVerifyFollow.Value) sb.Append(", verify ").Append(c_followVerifyOk).Append(" ok / ").Append(c_followVerifyBad).Append(" not");
+            }
+            if (s_swingRetries > 0) sb.Append("; ").Append(s_swingRetries).Append(" refusal(s) mid-swing retried after 0.75 s");   // 1.6.90 N4
+            s_swingRetries = 0;
             s_toFighters = s_toLowerPing = s_accepted = s_declined = 0;
+            c_followTarget = c_followFallback = c_followHeld = c_followOwnerIsTarget = c_followVerifyOk = c_followVerifyBad = 0;
             s_declineReasons.Clear();
             return sb.ToString();
         }
@@ -175,6 +209,7 @@ namespace FiresGhettoNetworkMod
             double now = Time.realtimeSinceStartupAsDouble;
             if (now < s_nextPass) return;
             s_nextPass = now + PassSeconds;
+            CheckFollows(__instance, now);   // 1.6.87 N3 verify: nothing queued unless "Verify Follow Target" is on
             if (!s_prefabsScanned) ScanPrefabs(); else ScanNewPrefabs();   // 1.6.27
             if (s_creaturePrefabs.Count == 0) return;
 
@@ -198,7 +233,9 @@ namespace FiresGhettoNetworkMod
                 {
                     for (int dx = -1; dx <= 1; dx++)
                     {
-                        var objects = sectors[(int)ZoneSystem.SectorToIndex(zone.x + dx, zone.y + dy).Sector];
+                        uint idx = ZoneSystem.SectorToIndex(zone.x + dx, zone.y + dy).Sector;
+                        if (idx >= (uint)sectors.Length) continue;
+                        var objects = sectors[idx];
                         if (objects == null) continue;
                         for (int i = 0; i < objects.Count; i++)
                         {
@@ -241,13 +278,22 @@ namespace FiresGhettoNetworkMod
             string busy = CombatReason(zdo, now);
             FightMode mode = ConfigFightMode != null ? ConfigFightMode.Value : FightMode.Vanilla;
             ZNetPeer fighter = null;   // 1.6.84: set only in FirstFighter mode; before, it was never set and the fighter branch below was unreachable
-            if (busy != null && mode == FightMode.FirstFighter)
+            if (busy != null && mode == FightMode.FollowTarget)
+            {
+                // 1.6.87 N3: the player this creature is attacking, from TargetSync's keys; unknown = the first-fighter rule below
+                if (s_followHoldEnds.TryGetValue(id, out double holdEnds) && now < holdEnds) { c_followHeld++; NoteSkip("fight, follow hold (6 s)", zdo, now); return false; }
+                long targetPeer = TargetPeer(zdo, owner);
+                if (targetPeer == owner) { c_followOwnerIsTarget++; NoteSkip("fight, already run by its target", zdo, now); return false; }
+                if (targetPeer != 0L) fighter = ZNet.instance.GetPeer(targetPeer);
+                if (fighter == null) c_followFallback++;
+            }
+            if (busy != null && (mode == FightMode.FirstFighter || (mode == FightMode.FollowTarget && fighter == null)))
             {
                 if (s_firstFighter.TryGetValue(id, out var first)) fighter = ZNet.instance.GetPeer(first.Peer);
                 if (fighter == null || fighter.m_uid == owner) { NoteSkip(fighter == null ? "fight, first fighter unknown or gone" : "fight, held by its first fighter", zdo, now); return false; }
             }
             bool fightAllowed = busy == null || mode != FightMode.Vanilla;
-            bool holdApplies = !(busy != null && mode == FightMode.FirstFighter);   // a fight's first hand-off goes now, not after 30 s
+            bool holdApplies = !(busy != null && (mode == FightMode.FirstFighter || mode == FightMode.FollowTarget));   // a fight's first hand-off goes now, not after 30 s
             double hold = OwnershipSteady.HysteresisOn ? OwnershipSteady.HoldSeconds(id, MinHoldSeconds, now) : MinHoldSeconds;   // [wishbone] ownstab N22: doubling hold
             if (!fightAllowed || (holdApplies && now - owned.Since < hold))
             {
@@ -280,7 +326,7 @@ namespace FiresGhettoNetworkMod
 
             ZNetPeer target = null;
             bool forFight = false;
-            if (fighterPresent && (mode == FightMode.FirstFighter || Rtt(fighter) <= ownerRtt + FighterPingAllowanceMs))
+            if (fighterPresent && (mode == FightMode.FirstFighter || mode == FightMode.FollowTarget || Rtt(fighter) <= ownerRtt + FighterPingAllowanceMs))
             {
                 target = fighter;
                 forFight = true;
@@ -324,7 +370,46 @@ namespace FiresGhettoNetworkMod
             OwnershipSteady.NoteMove(id, owner, target.m_uid, forFight, byTouch, now);   // [wishbone] ownstab (returns at once with its keys off)
             if (forFight) s_toFighters++;
             else s_toLowerPing++;
+            if (forFight && mode == FightMode.FollowTarget)
+            {
+                s_followHoldEnds[id] = now + FollowHoldSeconds;
+                c_followTarget++;
+                if (ConfigVerifyFollow != null && ConfigVerifyFollow.Value && s_followChecks.Count < MaxTrackedHits)
+                    s_followChecks.Add(new FollowCheck { Id = id, Expected = target.m_uid, At = now + FollowVerifySeconds });
+                LoggerOptions.LogDebug($"[CreatureOwnership] fight hand-off to its target: {id} prefab {zdo.GetPrefab()} from {owner} to {target.m_uid} ({busy})");
+            }
             return true;
+        }
+
+        /// <summary>1.6.87 N3: the peer of the player this creature targets, from TargetSync's keys written by its current owner; 0 = unknown
+        /// (no target, a key left by an earlier owner or by an owner without FGN, or the target is not a player).</summary>
+        private static long TargetPeer(ZDO zdo, long owner)
+        {
+            if (!zdo.GetBool(ZDOVars.s_haveTargetHash) || zdo.GetLong(s_targetWriterKey) != owner) return 0L;
+            ZDOID targetId = zdo.GetZDOID(s_targetKey);
+            if (targetId.IsNone()) return 0L;
+            ZDO target = ZDOMan.instance.GetZDO(targetId);
+            if (target == null || target.GetPrefab() != s_playerPrefab) return 0L;
+            return target.GetOwner();
+        }
+
+        /// <summary>1.6.87 N3 verify (key off by default): 2 s after a follow hand-off, the expected player owns the creature and its game targets that same player.</summary>
+        private static void CheckFollows(ZDOMan zdoMan, double now)
+        {
+            if (s_followChecks.Count == 0) return;
+            for (int i = s_followChecks.Count - 1; i >= 0; i--)
+            {
+                FollowCheck check = s_followChecks[i];
+                if (now < check.At) continue;
+                s_followChecks.RemoveAt(i);
+                ZDO zdo = zdoMan.GetZDO(check.Id);
+                if (zdo == null) continue;   // died or unloaded: nothing to prove
+                long owner = zdo.GetOwner();
+                long targets = TargetPeer(zdo, owner);
+                if (owner == check.Expected && (targets == 0L || targets == owner)) { c_followVerifyOk++; continue; }
+                c_followVerifyBad++;
+                LoggerOptions.LogDebug($"[CreatureOwnership] verify follow target: {check.Id} expected owner {check.Expected}, now owner {owner}, its game targets {(targets == 0L ? "nobody known" : targets.ToString())}");
+            }
         }
 
         /// <summary>Why a creature counts as fighting (null = idle). The server reads what every owner writes to the ZDO
@@ -422,7 +507,9 @@ namespace FiresGhettoNetworkMod
                         if (!s_pending.ContainsKey(id)) return;   // not a hand-off this peer asked for
 s_declined++;
             s_pending.Remove(id);
-            s_cooldowns[id] = Time.realtimeSinceStartupAsDouble + DeclinedCooldownSeconds;
+            bool swing = ConfigRetryAfterSwing != null && ConfigRetryAfterSwing.Value && (reason == "attacking" || reason == "staggering");   // 1.6.90 N4
+            s_cooldowns[id] = Time.realtimeSinceStartupAsDouble + (swing ? RetryAfterSwingSeconds : DeclinedCooldownSeconds);
+            if (swing) s_swingRetries++;
             string key = string.IsNullOrEmpty(reason) ? "other" : reason;
             s_declineReasons.TryGetValue(key, out int count);
             s_declineReasons[key] = count + 1;
@@ -639,6 +726,10 @@ s_declined++;
             foreach (var entry in s_cooldowns)
                 if (entry.Value < now) s_stale.Add(entry.Key);
             foreach (var id in s_stale) s_cooldowns.Remove(id);
+            s_stale.Clear();
+            foreach (var entry in s_followHoldEnds)
+                if (entry.Value < now) s_stale.Add(entry.Key);
+            foreach (var id in s_stale) s_followHoldEnds.Remove(id);   // 1.6.87 N3: bounded to creatures followed in the last 6 s
         }
 
         private static void PruneHandedOff() => RemoveOlderThan(s_handedOff, Time.realtimeSinceStartupAsDouble - ForwardHitsSeconds);

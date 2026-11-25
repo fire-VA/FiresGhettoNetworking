@@ -94,6 +94,26 @@ namespace FiresGhettoNetworkMod
         [HarmonyPatch(typeof(ZDOMan), nameof(ZDOMan.AddPeer)), HarmonyPostfix]
         private static void PeerAdded(ZDOMan __instance) { if (s_deferred) Seed(__instance, true); }
 
+        /// <summary>
+        /// 1.6.98: "Fast Leave Cleanup" flipped live. Off: Tracking reads the key, so the next leave runs vanilla's walk (as before).
+        /// On, on a server with a world loaded: the list is built again now. A list from before an off spell is never reused, since
+        /// objects that lost Persistent while it was off were not added; a host with players already in builds it at once.
+        /// </summary>
+        internal static void ApplyLive(bool on)
+        {
+            if (!on) { LoggerOptions.LogLive("Fast Leave Cleanup", false, "the next leave runs vanilla's cleanup walk"); return; }
+            ZDOMan man = ZDOMan.instance;
+            if (s_broken || man == null || ZNet.instance == null || !ZNet.instance.IsServer())
+            {
+                LoggerOptions.LogLive("Fast Leave Cleanup", true, s_broken ? "nothing: off on this game build or after a self-check miss" : "the list is built when a world loads");
+                return;
+            }
+            s_seeded = false;
+            bool peersIn = ZNet.instance.GetPeers().Count > 0;
+            Seed(man, peersIn);
+            LoggerOptions.LogLive("Fast Leave Cleanup", true, s_seeded ? $"leave cleanup list built now ({s_nonPersistent.Count} object(s))" : "the list is built when the first player joins");
+        }
+
         private static void Seed(ZDOMan man, bool atJoin = false)
         {
             if (!ConfigEnabled.Value || s_broken) return;

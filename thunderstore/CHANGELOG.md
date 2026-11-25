@@ -1,5 +1,29 @@
-## 1.6.84
+## 1.6.109
 
+### Fixed
+- Fixed IndexOutOfRangeException in SectorChangeTracker on worlds larger than vanilla (Expand World Size); tracking now sizes to the world's sector grid. Workaround for older versions: Skip Unchanged Areas = false.
+- On those worlds the server no longer stops sending objects to players past the vanilla edge. The other sector lookups (net views, creature, ship and vehicle ownership) are bounds-checked the same way.
+
+### For mod authors
+- FgnApi 10: AddKeepAlive(id, where, pinned, exempt), an exempt keep-alive area that works without Fires Companions.
+## 1.6.106
+
+Fires Ghetto Networking does networking only. General fixes live in Fires Fixes and Fires Easy Bake Meshes.
+
+### Fixed
+- Frozen monsters on servers (crypts, players without the mod): a creature the server had taken but not loaded now goes to the nearby player, and returns to the server once it is loaded.
+- Turning ship simulation on or off live no longer makes moored ships flip owners.
+- No distant-object scan in single player; on servers it is spread over frames.
+- Server ground snapping ignores supports above the point (objects no longer snap up onto ledges), and a held cart no longer prints a velocity warning.
+
+### New
+- Most settings apply live (the ownership mode still needs a restart). Player Limit is read per join.
+- New options, all OFF: idle creature / resting item / floating item / static piece sync cuts; FollowTarget fight mode; retry hand-off after a swing; the server leaves fighting creatures with players; Lag-Fair Parry; Stale Owner Guard; Handshake Safety; Budget Pool / Parity.
+
+### Settings changed
+- "Send Remote Motion Timestamps" is now OFF (it only matters with Remote Motion, also off).
+
+## 1.6.84
 ### Changed
 - Single-player features moved to FiresFixes. FiresGhettoNetworking is now networking only. These are: fireplace fuel, sleep skip, spawn and terrain-compiler guards, spread-out terrain rebuilds, spread-out dungeon loading, saved-data reads, the tame check command, ground snap for clients and hosts, the invulnerable-piece support skip, and the cape and fall-through checks. FiresFixes uses the SAME config keys, so install FiresFixes 0.1.91 or newer to keep them. A dedicated server keeps its own ground snap in FiresGhettoNetworking.
 - When EasyBakeMeshes' object pacer is running, FiresGhettoNetworking steps aside and lets it pace object creation. Without EasyBakeMeshes, FiresGhettoNetworking paces as before.
@@ -39,8 +63,6 @@
 - Fewer warnings with WackysDatabase broken item clones (handled, nothing lost). (logs)
 
 If you can't update yet: set "Spread Terrain Rebuilds = false" under [02 - Client Performance] in BepInEx\config\com.Fire.FiresGhettoNetworkMod.cfg, with the game closed.
-
-## 1.6.28
 - The keep-alive and homestead settings now live in FiresCompanions. Update FiresCompanions to 0.1.123 or newer with this version.
 
 ## 1.6.27
@@ -60,8 +82,6 @@ If you can't update yet: set "Spread Terrain Rebuilds = false" under [02 - Clien
 
 ## 1.5.78
 - Bug fixes and improvements.
-
-## 1.5.72
 - Fires companions are never taken over by the server or moved between players any more, so a wild companion no longer T-poses or floats.
 - With "Server ZDO Ownership" on, picking up items and editing terrain work again.
 - "Balance Creature Ownership" no longer moves a creature in the middle of a fight, so group fights stay in sync.

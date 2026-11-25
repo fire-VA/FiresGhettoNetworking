@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -92,8 +93,9 @@ namespace FiresGhettoNetworkMod
 
         // Before ZDOMan sends to any peer (first of the SendZDOs prefixes, so the delta encoder and writer see the held revision);
         // the work runs once per frame.
+        private static ProfilerMarker s_pm_OsrSendPre; private static bool s_pm_OsrSendPre_ok;
         [HarmonyPatch(typeof(ZDOMan), "SendZDOs"), HarmonyPrefix, HarmonyPriority(Priority.First)]
-        private static void Send_Prefix() => BeforeSend();
+        private static void Send_Prefix() { using (FgnPm.Auto(ref s_pm_OsrSendPre, ref s_pm_OsrSendPre_ok, "FGN OwnerSafeRevisions.Send_Prefix")) { BeforeSend(); } }
 
         internal static void BeforeSend()
         {

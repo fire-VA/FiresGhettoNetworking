@@ -29,6 +29,12 @@ namespace FiresGhettoNetworkMod
                 logger.LogMessage(data);
         }
 
+        // 1.6.98: one Info line per key flipped live mid-session (the TD leg quotes it).
+        public static void LogLive(string key, bool on, string what)
+        {
+            LogInfo("[FGN] " + key + " now " + (on ? "ON" : "OFF") + ", applied live: " + what);
+        }
+
         public static bool VerboseEnabled =>
             FiresGhettoNetworkMod.ConfigLogLevel != null && FiresGhettoNetworkMod.ConfigLogLevel.Value >= LogLevel.Info;
 

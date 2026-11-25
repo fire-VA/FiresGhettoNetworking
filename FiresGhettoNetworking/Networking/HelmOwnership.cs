@@ -188,7 +188,9 @@ namespace FiresGhettoNetworkMod
                 for (int dy = -SectorsEachSide; dy <= SectorsEachSide; dy++)
                     for (int dx = -SectorsEachSide; dx <= SectorsEachSide; dx++)
                     {
-                        var objects = zdoMan.m_objectsBySector[(int)ZoneSystem.SectorToIndex(zone.x + dx, zone.y + dy).Sector];
+                        uint idx = ZoneSystem.SectorToIndex(zone.x + dx, zone.y + dy).Sector;
+                        if (idx >= (uint)zdoMan.m_objectsBySector.Length) continue;
+                        var objects = zdoMan.m_objectsBySector[idx];
                         if (objects == null) continue;
                         for (int i = 0; i < objects.Count; i++)
                         {
@@ -225,6 +227,7 @@ namespace FiresGhettoNetworkMod
 
         private static void OnShipHandBackRequested(ZRpc rpc, ZDOID id)
         {
+            if (!HandshakeSafety.PeerGate.Accepted(rpc, "Helm hand-back request")) return;   // 1.6.88 N31: only from the server we have joined
             var zdo = ZDOMan.instance?.GetZDO(id);
             var view = zdo != null && ZNetScene.instance != null ? ZNetScene.instance.FindInstance(zdo) : null;
             var serverPeer = ZNet.instance?.GetServerPeer();

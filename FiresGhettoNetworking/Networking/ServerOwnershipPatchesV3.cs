@@ -43,6 +43,7 @@ namespace FiresGhettoNetworkMod
         private static int s_zdosProcessed;
         private static int s_transfersToServer;
         private static int s_releases;
+        private static int s_refusedNoInstance, s_uncreatedHandedToPeer;   // 1.6.97 ([fgn], Fire's mixed-client report 11-14): the server never owns a creature it has not loaded
         private static int s_simulatedSeen;
         private static int s_nonSimulatedTransfersToPeer;
         private static int s_takenOver;   // creatures taken from their present peer owner
@@ -168,6 +169,7 @@ namespace FiresGhettoNetworkMod
                 // player's. Selective means "the server owns monsters": a simulated (non-tamed) creature owned by the peer whose
                 // pass this is goes to the server, once, when the server has it instantiated (so it really simulates it).
                 if (simulated && uid != serverUid && owner == uid && !zdo.GetBool(ZDOVars.s_tamed) && !HelmOwnership.HelmsmanHolds(zdo)   // 1.6.31: never from the helmsman
+                    && !ServerOwnershipPatches.KeepFightWithPlayer(zdo)   // 1.6.90 N5: never mid-fight
                     && ZNetScene.instance != null && ZNetScene.instance.FindInstance(zdo) != null)
                 {
                     zdo.SetOwner(serverUid);
@@ -192,6 +194,18 @@ namespace FiresGhettoNetworkMod
                 {
                     zdo.SetOwner(uid);
                     ServerOwnershipPatches.NoteTameReturned(zdo.m_prefab);
+                    continue;
+                }
+
+                // 1.6.97 ([fgn], Fire 11-14 player report: creatures frozen in a dungeon until a player left): a creature the SERVER owns but has no
+                // instance of (its zone not loaded on the server yet, its create pass behind, or a prefab it cannot build) is simulated by nobody,
+                // so every player sees it frozen. It goes to the covering player (vanilla's rule); once the server has it instantiated, the
+                // take-over above moves it back once.
+                if (simulated && owner == serverUid && uid != serverUid && ZNetScene.instance != null && ZNetScene.instance.FindInstance(zdo) == null
+                    && ZNetScene.InActiveArea(zdo.GetPosition(), zone))
+                {
+                    zdo.SetOwner(uid);
+                    s_uncreatedHandedToPeer++;
                     continue;
                 }
 
@@ -247,7 +261,10 @@ namespace FiresGhettoNetworkMod
                     // hand ownership to the asking peer (uid).
                     // Never a tamed one: a Core companion simulates only on its owner player's peer (its
                     // AI, commands and OwnerAssist gate on IsOwner), so it takes the vanilla path below and Core's keeper claims it back.
-                    if (simulated && !zdo.GetBool(ZDOVars.s_tamed))
+                    // 1.6.97 ([fgn]): and only when the server has it instantiated (as the take-over above); otherwise the vanilla path below
+                    bool serverHasIt = ZNetScene.instance != null && ZNetScene.instance.FindInstance(zdo) != null;
+                    if (simulated && !zdo.GetBool(ZDOVars.s_tamed) && !serverHasIt) s_refusedNoInstance++;
+                    if (simulated && !zdo.GetBool(ZDOVars.s_tamed) && serverHasIt)
                     {
                         zdo.SetOwner(serverUid);
                         s_transfersToServer++;
@@ -291,6 +308,7 @@ namespace FiresGhettoNetworkMod
                     + $"{s_interactablesReturned} server-owned interactable(s) handed to the covering player, "
                     + $"{s_nonSimulatedTransfersToPeer} transfers-to-peer (non-simulated), "
                     + $"{s_releases} releases-to-unowned, "
+                    + $"{s_refusedNoInstance} kept from the server (it has no instance), {s_uncreatedHandedToPeer} server-owned without an instance handed to the covering player (1.6.97), "
                     + $"{s_flipBacks} handed back to their previous peer within {FlipBackSeconds:F0} s.");
                 s_flipBacks = 0;
                 PruneHandOffs(now);
@@ -302,6 +320,8 @@ namespace FiresGhettoNetworkMod
                 s_interactablesReturned = 0;
                 s_nonSimulatedTransfersToPeer = 0;
                 s_releases = 0;
+                s_refusedNoInstance = 0;
+                s_uncreatedHandedToPeer = 0;
                 s_nextStatLogTime = now + 10f;
             }
 

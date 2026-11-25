@@ -85,8 +85,10 @@ namespace FiresGhettoNetworkMod
                     && TransformWriteRate.ConfigWritesPerSecond != null && TransformWriteRate.ConfigWritesPerSecond.Value > 0f;
                 bool stamps = RemoteMotion.ConfigSendStamps != null && RemoteMotion.ConfigSendStamps.Value;
                 bool rescue = ServerAuthorityPatches.SimulationActive;
-                bool want = limiter || stamps || rescue;
-                string features = $"write limit {(limiter ? "on" : "off")}, motion stamps {(stamps ? "on" : "off")}, SSS rescue {(rescue ? "on" : "off")}";
+                bool deadband = IdleCreatureDeadband.On;   // 1.6.85 (row 38)
+                bool floaters = TransformWriteRate.FloatOn;   // 1.6.89 N27b
+                bool want = limiter || stamps || rescue || deadband || floaters;
+                string features = $"write limit {(limiter ? "on" : "off")}, motion stamps {(stamps ? "on" : "off")}, SSS rescue {(rescue ? "on" : "off")}, idle deadband {(deadband ? "on" : "off")}, floating item deadband {(floaters ? "on" : "off")}";
                 if (want == s_attached) { FiresGhettoNetworkMod.Log?.LogDebug($"[ZSyncHooks] OwnerSync stays {(want ? "attached" : "detached")} ({why}; {features})"); return; }
                 if (s_harmony == null) s_harmony = new Harmony(HarmonyId);
                 var target = AccessTools.Method(typeof(ZSyncTransform), "OwnerSync");

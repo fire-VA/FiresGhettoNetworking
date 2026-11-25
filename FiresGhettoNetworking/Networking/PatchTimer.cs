@@ -7,6 +7,7 @@ using System.Text;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -65,15 +66,19 @@ namespace FiresGhettoNetworkMod
 
         private static bool On => ConfigEnabled != null && ConfigEnabled.Value && LoggerOptions.DebugEnabled;
 
+        private static ProfilerMarker s_pm_PatchTimerTick; private static bool s_pm_PatchTimerTick_ok;
         [HarmonyPatch(typeof(ZNetScene), "Update"), HarmonyPostfix]
         private static void Tick()
         {
-            if (!On) { if (s_installed) Remove(); return; }
-            // 1.6.47 ([lead] 11-07): a dedicated server has no local player; it times once the server runs (ZNet.cs:1877 IsServer)
-            if (Player.m_localPlayer == null && (ZNet.instance == null || !ZNet.instance.IsServer())) return;
-            float now = Time.realtimeSinceStartup;
-            if (now >= s_nextScan) { s_nextScan = now + RescanSeconds; Scan(); }
-            if (s_installed && now >= s_nextReport) { if (s_nextReport > 0f) Report(now); s_nextReport = now + ReportSeconds; ResetCounts(); }
+            using (FgnPm.Auto(ref s_pm_PatchTimerTick, ref s_pm_PatchTimerTick_ok, "FGN PatchTimer.Tick"))
+            {
+                if (!On) { if (s_installed) Remove(); return; }
+                // 1.6.47 ([lead] 11-07): a dedicated server has no local player; it times once the server runs (ZNet.cs:1877 IsServer)
+                if (Player.m_localPlayer == null && (ZNet.instance == null || !ZNet.instance.IsServer())) return;
+                float now = Time.realtimeSinceStartup;
+                if (now >= s_nextScan) { s_nextScan = now + RescanSeconds; Scan(); }
+                if (s_installed && now >= s_nextReport) { if (s_nextReport > 0f) Report(now); s_nextReport = now + ReportSeconds; ResetCounts(); }
+            }
         }
 
         // ---- install ----

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
@@ -46,15 +47,67 @@ namespace FiresGhettoNetworkMod
                     // 1.6.75: the sweep walks only live ZSyncTransforms (kept by their own OnEnable / OnDisable), a slice a frame
                     harmony.Patch(AccessTools.Method(typeof(ZSyncTransform), "OnEnable"), postfix: new HarmonyMethod(typeof(KinematicSweepOwner), nameof(OnSyncEnable)));
                     harmony.Patch(AccessTools.Method(typeof(ZSyncTransform), "OnDisable"), postfix: new HarmonyMethod(typeof(KinematicSweepOwner), nameof(OnSyncDisable)));
+                    NoteApplied(harmony, true, go);   // 1.6.98: for the live swap
                     LoggerOptions.LogInfo($"[KinematicSync] '{Key}' on: no ClientSync prefix; kinematic flags swept every {Sweeper.Interval:0} s");
                 }
                 else
                 {
                     harmony.Patch(AccessTools.Method(typeof(ZSyncTransform), "ClientSync"), prefix: new HarmonyMethod(typeof(KinematicSweepOwner), nameof(RefreshPrefix)));
+                    NoteApplied(harmony, false, null);   // 1.6.98: for the live swap
                     LoggerOptions.LogInfo($"[KinematicSync] '{Key}' off: ClientSync refreshes the kinematic flag, each object every {Stride}th frame");
                 }
             }
             catch (Exception e) { LoggerOptions.LogWarning($"[KinematicSync] could not attach ({e.GetType().Name}: {e.Message}); vanilla's cached flag stays"); }
+        }
+
+        // 1.6.98: the key swaps the two ways live. Only this class's own patches are removed (Unpatch by patch method, never by id).
+        private static Harmony s_harmony;
+        private static GameObject s_sweeperGo;
+        private static bool s_sweepMode;
+
+        /// <summary>Remembers what Apply attached (called from Apply only).</summary>
+        private static void NoteApplied(Harmony harmony, bool sweep, GameObject go) { s_harmony = harmony; s_sweepMode = sweep; s_sweeperGo = go; }
+
+        /// <summary>From Ascend's SettingChanged on the key: swap the per-tick prefix and the 2 s sweeper.</summary>
+        internal static void ApplyLive(bool on)
+        {
+            if (!s_applied || s_harmony == null) { LoggerOptions.LogLive(Key, on, "nothing: the kinematic sync never attached this session"); return; }
+            if (on == s_sweepMode) { LoggerOptions.LogLive(Key, on, "already running that way"); return; }
+            MethodInfo clientSync = AccessTools.Method(typeof(ZSyncTransform), "ClientSync");
+            MethodInfo onEnable = AccessTools.Method(typeof(ZSyncTransform), "OnEnable");
+            MethodInfo onDisable = AccessTools.Method(typeof(ZSyncTransform), "OnDisable");
+            try
+            {
+                if (on)
+                {
+                    s_harmony.Unpatch(clientSync, AccessTools.Method(typeof(KinematicSweepOwner), nameof(RefreshPrefix)));
+                    s_harmony.Patch(onEnable, postfix: new HarmonyMethod(typeof(KinematicSweepOwner), nameof(OnSyncEnable)));
+                    s_harmony.Patch(onDisable, postfix: new HarmonyMethod(typeof(KinematicSweepOwner), nameof(OnSyncDisable)));
+                    // ZSyncTransforms enabled before the swap never ran the OnEnable postfix: register the live ones once.
+                    int seeded = 0;
+                    foreach (ZSyncTransform sync in UnityEngine.Object.FindObjectsOfType<ZSyncTransform>())
+                        if (sync != null && sync.isActiveAndEnabled) { OnSyncEnable(sync); seeded++; }
+                    var go = new GameObject("FGN KinematicSync");
+                    UnityEngine.Object.DontDestroyOnLoad(go);
+                    go.hideFlags = HideFlags.HideAndDontSave;
+                    go.AddComponent<Sweeper>();
+                    s_sweeperGo = go;
+                    s_sweepMode = true;
+                    LoggerOptions.LogLive(Key, true, $"ClientSync prefix removed, 2 s sweeper started over {seeded} live ZSyncTransform(s)");
+                }
+                else
+                {
+                    s_harmony.Unpatch(onEnable, AccessTools.Method(typeof(KinematicSweepOwner), nameof(OnSyncEnable)));
+                    s_harmony.Unpatch(onDisable, AccessTools.Method(typeof(KinematicSweepOwner), nameof(OnSyncDisable)));
+                    if (s_sweeperGo != null) UnityEngine.Object.Destroy(s_sweeperGo);
+                    s_sweeperGo = null;
+                    s_syncs.Clear(); s_index.Clear();
+                    s_harmony.Patch(clientSync, prefix: new HarmonyMethod(typeof(KinematicSweepOwner), nameof(RefreshPrefix)));
+                    s_sweepMode = false;
+                    LoggerOptions.LogLive(Key, false, $"sweeper stopped, ClientSync refreshes the flag again (each object every {Stride}th frame)");
+                }
+            }
+            catch (Exception e) { LoggerOptions.LogWarning($"[KinematicSync] live swap failed ({e.GetType().Name}: {e.Message}); restart to switch"); }
         }
 
         private static readonly AccessTools.FieldRef<ZSyncTransform, Rigidbody> s_body = AccessTools.FieldRefAccess<ZSyncTransform, Rigidbody>("m_body");

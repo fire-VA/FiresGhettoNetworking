@@ -13,7 +13,7 @@ namespace FiresGhettoNetworkMod
     /// and any jump a new update brings is blended out instead of snapped.
     ///
     /// Only players whose game stamps its updates and who aren't aboard a ship or cart; everyone else is vanilla.
-    /// Stamping is on by default, as other players' games need it.
+    /// Stamping is off by default since 1.6.102 (nothing reads it while Remote Motion is off); testers turn both on.
     /// No hooks of its own: TransformWriteRate's OwnerSync prefix stamps, PlayerPositionSyncPatches' ZDO.Deserialize and
     /// Player.LateUpdate postfixes feed and draw, and OwnershipHandoffPatches' CustomFixedUpdate prefix keeps vanilla's
     /// ClientSync off a player drawn here.
@@ -56,10 +56,10 @@ namespace FiresGhettoNetworkMod
         {
             // 1.6.42 (Fire 11-05): "it's meant to be false by default". On, other players shake while they walk (player report); off until
             // the cause is fixed. Existing cfgs keep their value (never forced at read time).
-            ConfigEnabled = config.Bind("03 - Player Sync", "Remote Motion (experimental)", false,
-                Cfg.Basic("Draws other players' movement smoothly. Experimental: can make other players shake; leave off unless testing."));
-            ConfigSendStamps = config.Bind("03 - Player Sync", "Send Remote Motion Timestamps", true,
-                Cfg.Adv("Adds timestamps to your movement so others can draw you smoothly."));
+            ConfigEnabled = config.Bind("03 - Player Sync", "Remote Motion (experimental)", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
+                Cfg.Basic("Draws other players' movement smoothly. Experimental, off by default: turn on to try it; if other players shake, turn it off."));
+            ConfigSendStamps = config.Bind("03 - Player Sync", "Send Remote Motion Timestamps", /* 1.6.102 ([fgn], lead 11-16): OFF, the only reader is other players' Remote Motion (experimental, OFF) */ false,
+                Cfg.Adv("Adds timestamps to your movement so others can draw you smoothly. Only used by players who turn on 'Remote Motion (experimental)'; turn this on too when testing it."));
             ConfigDelayMs = config.Bind("03 - Player Sync", "Remote Motion Delay (ms)", DefaultDelayMs,
                 Cfg.Adv("How far behind other players are drawn. Lower = snappier, more overshoot.",
                     new AcceptableValueRange<int>(0, 200)));

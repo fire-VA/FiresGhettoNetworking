@@ -88,6 +88,31 @@ namespace FiresGhettoNetworkMod
         {
             public Character C; public Transform Root; public Transform Visual; public Vector3 BaseLocal; public Vector3 LastRoot;
             public Vector3 Offset; public double Until; public bool Moved;
+            public Vector3 LastSet;   // 1.6.89 N8 verify: the local position this ease last wrote to the visual
+        }
+
+        // 1.6.89 ([generator], round-2 N8 verify, lead + [fgn] 11-11): "Verify Hand-off Ease" (off). At every ease end: the offset left at that moment
+        // (converged under 1 cm, or snapped by reason) and whether another script moved m_visual while the ease held it (Restore would overwrite that).
+        // Counters only; nothing is built unless the key is on (Report line).
+        public static ConfigEntry<bool> ConfigVerifyEase;
+        private const float ConvergedMeters = 0.01f, ForeignMoveMeters = 0.001f;
+        private const int EndDone = 0, EndGained = 1, EndDead = 2;
+        private static int s_vConverged, s_vSnapGained, s_vSnapDead, s_vSnapWindow, s_vForeign;
+        private static float s_vMaxResidual;
+        private static bool VerifyEaseOn() => ConfigVerifyEase != null && ConfigVerifyEase.Value;
+
+        private static void VerifyEnd(ref Ease e, int why)
+        {
+            if (!VerifyEaseOn()) return;
+            float r = e.Offset.magnitude;
+            if (r < ConvergedMeters) s_vConverged++;
+            else
+            {
+                if (why == EndGained) s_vSnapGained++; else if (why == EndDead) s_vSnapDead++; else s_vSnapWindow++;
+                if (r > s_vMaxResidual) s_vMaxResidual = r;
+            }
+            if (e.Moved && e.Visual != null && (e.Visual.localPosition - e.LastSet).sqrMagnitude > ForeignMoveMeters * ForeignMoveMeters) s_vForeign++;
+            s_dirty = true;
         }
 
         private static readonly Dictionary<ZDOID, Edge> s_lost = new Dictionary<ZDOID, Edge>();
@@ -139,13 +164,23 @@ namespace FiresGhettoNetworkMod
 
         public static void InitConfig(ConfigFile config)
         {
-            ConfigForwardHits = config.Bind("04 - Networking", "Hand-off Forward Fight Hits", false,
+            ConfigForwardHits = config.Bind("04 - Networking", "Hand-off Forward Fight Hits", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("For 3 s after a creature changes owner (any cause), hits, staggers and heals that still reach the old owner are passed to the new owner once, and the new owner keeps ones that arrive before it knows it owns the creature. Needs FGN with this on at both players; with it off at either end, hits in that window are lost as in vanilla."));
-            ConfigCarryState = config.Bind("04 - Networking", "Hand-off Carry Fight State", false,
+            ConfigCarryState = config.Bind("04 - Networking", "Hand-off Carry Fight State", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("When a creature changes owner, the old owner sends its stagger build-up, knockback, attack timers, target and charge state to the new owner, so the creature carries on its attack, stagger and chase instead of starting over. Needs FGN with this on at both players."));
-            ConfigEase = config.Bind("04 - Networking", "Hand-off Ease Shown Position", false,
+            ConfigEase = config.Bind("04 - Networking", "Hand-off Ease Shown Position", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("When a creature you do not run changes owner, a sudden jump in where it is drawn is smoothed out over a few frames. Only the drawn model moves; where the creature really is (hits, collisions, the world data) is untouched. Works on its own on your game."));
+            ConfigVerifyEase = config.Bind("04 - Networking", "Verify Hand-off Ease", false,
+                Cfg.Adv("Testing aid for Hand-off Ease Shown Position: counts whether each smoothing ended with the drawn model back in place (under 1 cm) or had to snap, and whether anything else moved the model meanwhile. In the hand-off Debug report."));
+            // 1.6.103 ([2ic] review S3): the owner-edge prefix runs per SetOwnerInternal; one cached bool instead of up to 3 ConfigEntry reads, kept live
+            ConfigForwardHits.SettingChanged += (_, __) => RefreshAnyKey();
+            ConfigCarryState.SettingChanged += (_, __) => RefreshAnyKey();
+            ConfigEase.SettingChanged += (_, __) => RefreshAnyKey();
+            RefreshAnyKey();
         }
+
+        private static bool s_anyKey;
+        private static void RefreshAnyKey() => s_anyKey = AnyKeyOn();
 
         internal static bool AnyKeyOn() =>
             (ConfigForwardHits != null && ConfigForwardHits.Value) || (ConfigCarryState != null && ConfigCarryState.Value) || (ConfigEase != null && ConfigEase.Value);
@@ -200,7 +235,7 @@ namespace FiresGhettoNetworkMod
         static void OwnerBefore(ZDO __instance, out long __state)
         {
             __state = 0L;
-            if (!On || !AnyKeyOn()) return;
+            if (!On || !s_anyKey) return;
             __state = __instance.GetOwner();
         }
 
@@ -656,7 +691,7 @@ namespace FiresGhettoNetworkMod
         private static void RemoveEase(Character c)
         {
             for (int i = 0; i < s_easeCount; i++)
-                if (s_eases[i].C == c) { Restore(ref s_eases[i]); RemoveEaseAt(i); return; }
+                if (s_eases[i].C == c) { VerifyEnd(ref s_eases[i], EndGained); Restore(ref s_eases[i]); RemoveEaseAt(i); return; }
         }
 
         private static void RemoveEaseAt(int i)
@@ -703,7 +738,7 @@ namespace FiresGhettoNetworkMod
                 if (e.C == null || e.Visual == null || e.Root == null) { RemoveEaseAt(i); continue; }   // destroyed: nothing to restore
                 ZNetView view = s_charView(e.C);
                 ZDO zdo = (object)view != null && view.IsValid() ? view.GetZDO() : null;
-                if (zdo == null || zdo.IsOwner() || e.C.IsDead()) { Restore(ref e); RemoveEaseAt(i); continue; }
+                if (zdo == null || zdo.IsOwner() || e.C.IsDead()) { VerifyEnd(ref e, zdo != null && zdo.IsOwner() ? EndGained : EndDead); Restore(ref e); RemoveEaseAt(i); continue; }
 
                 Vector3 root = e.Root.position;
                 Vector3 step = root - e.LastRoot;
@@ -720,11 +755,12 @@ namespace FiresGhettoNetworkMod
                 if (e.Offset.sqrMagnitude > TeleportMeters * TeleportMeters) e.Offset = e.Offset.normalized * TeleportMeters;
                 if (e.Offset.sqrMagnitude < 1e-6f)
                 {
-                    if (now > e.Until) { Restore(ref e); RemoveEaseAt(i); s_easeDone++; continue; }
+                    if (now > e.Until) { VerifyEnd(ref e, EndDone); Restore(ref e); RemoveEaseAt(i); s_easeDone++; continue; }
                     if (e.Moved) { e.Visual.localPosition = e.BaseLocal; e.Moved = false; }
                     continue;
                 }
                 e.Visual.localPosition = e.BaseLocal + e.Root.InverseTransformVector(e.Offset);
+                e.LastSet = e.Visual.localPosition;   // 1.6.89 N8 verify: what this ease wrote (a different value at the end = someone else moved it)
                 e.Moved = true;
             }
         }
@@ -786,6 +822,9 @@ namespace FiresGhettoNetworkMod
                 sb.Append(" Ease: started ").Append(s_easeStarted).Append(", pops eased ").Append(s_easePops).Append(" (largest ").Append(s_maxPop.ToString("F2"))
                   .Append(" m), teleports left alone ").Append(s_easeTeleports).Append(", finished ").Append(s_easeDone).Append(", table full ").Append(s_easeFull)
                   .Append(", active ").Append(s_easeCount).Append('.');
+            if (EaseOn() && VerifyEaseOn())
+                sb.Append(" Ease verify: ended in place ").Append(s_vConverged).Append(", snapped on gaining ownership ").Append(s_vSnapGained).Append(", on death / leaving ").Append(s_vSnapDead)
+                  .Append(", at the window end ").Append(s_vSnapWindow).Append(" (largest ").Append(s_vMaxResidual.ToString("F2")).Append(" m); model moved by something else ").Append(s_vForeign).Append('.');
             LoggerOptions.LogDebug(sb.ToString());
             ResetCounters();
         }
@@ -796,6 +835,7 @@ namespace FiresGhettoNetworkMod
             s_stateSent = s_stateSkippedIdle = s_stateRateCapped = s_stateAppliedEarly = s_stateAppliedLate = s_stateParked = s_stateRejected = s_stateExpired = 0;
             s_lostEdges = s_gainedEdges = s_observerEdges = 0;
             s_easeStarted = s_easePops = s_easeTeleports = s_easeDone = s_easeFull = 0;
+            s_vConverged = s_vSnapGained = s_vSnapDead = s_vSnapWindow = s_vForeign = 0; s_vMaxResidual = 0f;
             s_lastReject = null;
             s_maxPop = 0f;
         }

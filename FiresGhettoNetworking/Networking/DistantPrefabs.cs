@@ -45,7 +45,7 @@ namespace FiresGhettoNetworkMod
         /// <summary>After a batch of registrations: mark + send on the server now, and let EBM rebuild its client cache.</summary>
         internal static void Refresh()
         {
-            TryServerMarkAndSend();
+            s_restart = true;   // 1.6.94: the Driver starts a fresh spread scan on its next frame
             if (!OnDedicated) EbmBridge.Call("RefreshDistantPrefabs", Type.EmptyTypes, new object[0]);
         }
 
@@ -66,26 +66,63 @@ namespace FiresGhettoNetworkMod
             LoggerOptions.LogInfo("[DistantPrefabs] first registration: distant prefab streaming on");
         }
 
-        private static void TryServerMarkAndSend()
+        // 1.6.94 ([fgn], lead 11-12, parked dedi item): the scan is spread over frames. Each step is one vanilla
+        // GetAllZDOsWithPrefabIterative call (its own 400-sector unit, ZDOMan.cs:1523-1576); steps run until StepBudgetMs is
+        // spent, then the scan resumes next frame. Before 1.6.94 every prefab's whole sector walk ran in one frame every 10 s.
+        private const double StepBudgetMs = 0.5;
+        private static bool s_restart, s_scanning;
+        private static readonly List<string> s_scanPrefabs = new List<string>();
+        private static int s_prefabIdx, s_sectorIdx, s_matched, s_frames, s_steps;
+        private static long s_scanTicks, s_worstFrameTicks;
+
+        private static bool ServerReady => ZNet.instance != null && ZNet.instance.IsServer() && ZDOMan.instance != null && s_distance.Count > 0;
+
+        private static void StartScan()
         {
+            s_scanPrefabs.Clear();
+            s_scanPrefabs.AddRange(s_distance.Keys);
+            s_prefabIdx = 0; s_sectorIdx = 0; s_matched = 0; s_frames = 0; s_steps = 0; s_scanTicks = 0; s_worstFrameTicks = 0;
+            s_serverScan.Clear();
+            s_scanning = true;
+        }
+
+        /// <summary>Runs scan steps for up to StepBudgetMs; true when the whole scan finished this frame.</summary>
+        private static bool StepScan(int peers)
+        {
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            long budget = (long)(StepBudgetMs * System.Diagnostics.Stopwatch.Frequency / 1000.0);
+            bool done = false;
             try
             {
-                if (ZNet.instance == null || !ZNet.instance.IsServer() || ZDOMan.instance == null || s_distance.Count == 0) return;
-                foreach (var kv in s_distance)
+                while (true)
                 {
-                    s_serverScan.Clear();
-                    int idx = 0;
-                    while (!ZDOMan.instance.GetAllZDOsWithPrefabIterative(kv.Key, s_serverScan, ref idx)) { }
-                    foreach (var zdo in s_serverScan)
+                    if (s_prefabIdx >= s_scanPrefabs.Count) { done = true; break; }
+                    s_steps++;
+                    if (ZDOMan.instance.GetAllZDOsWithPrefabIterative(s_scanPrefabs[s_prefabIdx], s_serverScan, ref s_sectorIdx))
                     {
-                        if (zdo == null) continue;
-                        if (!zdo.Distant) zdo.SetDistant(true);
-                        ZDOMan.instance.ForceSendZDO(zdo.m_uid);
+                        foreach (var zdo in s_serverScan)
+                        {
+                            if (zdo == null || !zdo.IsValid()) continue;
+                            s_matched++;
+                            if (!zdo.Distant) zdo.SetDistant(true);
+                            ZDOMan.instance.ForceSendZDO(zdo.m_uid);
+                        }
+                        s_serverScan.Clear();
+                        s_prefabIdx++; s_sectorIdx = 0;
                     }
+                    if (System.Diagnostics.Stopwatch.GetTimestamp() - t0 >= budget) break;
                 }
-                s_serverScan.Clear();
             }
-            catch (Exception e) { LoggerOptions.LogDebug($"[DistantPrefabs] server scan threw: {e.Message}"); }
+            catch (Exception e) { LoggerOptions.LogDebug($"[DistantPrefabs] server scan threw: {e.Message}"); done = true; }
+            long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            s_scanTicks += dt; if (dt > s_worstFrameTicks) s_worstFrameTicks = dt; s_frames++;
+            if (done)
+            {
+                s_scanning = false; s_serverScan.Clear();
+                double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                LoggerOptions.LogDebug($"[DistantPrefabs] server scan: {s_scanPrefabs.Count} prefab(s), {s_matched} ZDO(s) matched, {peers} peer(s), {s_scanTicks * f:0.0} ms over {s_frames} frame(s) ({s_steps} step(s)), worst frame {s_worstFrameTicks * f:0.00} ms");
+            }
+            return done;
         }
 
         private sealed class Driver : MonoBehaviour
@@ -95,12 +132,15 @@ namespace FiresGhettoNetworkMod
 
             private void Update()
             {
-                if (ZNet.instance == null || !ZNet.instance.IsServer() || ZDOMan.instance == null || s_distance.Count == 0) return;
-                if (_first) { _first = false; _timer = 0f; TryServerMarkAndSend(); return; }
+                if (!ServerReady) { s_scanning = false; return; }
+                int peers = ZNet.instance.GetPeers().Count;
+                if (peers == 0) { _first = true; s_scanning = false; return; }   // 1.6.92: SP host = no-op; first peer's join scans on the next frame
+                if (s_restart || _first) { s_restart = false; _first = false; StartScan(); }
+                if (s_scanning) { if (StepScan(peers)) _timer = 0f; return; }
                 _timer += Time.deltaTime;
                 if (_timer < ServerScanSeconds) return;
                 _timer = 0f;
-                TryServerMarkAndSend();
+                StartScan();   // 10 s after the last scan finished
             }
         }
     }

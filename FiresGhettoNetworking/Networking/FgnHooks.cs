@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using FiresGhettoNetworkMod.AutoTune;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -67,7 +68,7 @@ namespace FiresGhettoNetworkMod
             s_serverAuthority = On(typeof(ServerAuthorityPatches));
             s_ownershipV3 = On(typeof(ServerOwnershipPatchesV3));
             s_ownershipV2 = On(typeof(ServerOwnershipPatches));
-            s_fight = On(typeof(FightNet));   // attached only when one of its keys is on at start
+            s_fight = On(typeof(FightNet));   // 1.6.98: always attached (was only with a key on at start); FightNet.OnDeserialize / OnShutdown return at once with nothing tracked
             Type[] hooks = typeof(FgnHooks).GetNestedTypes(BindingFlags.NonPublic);
             if (SteamSide.Present) return hooks;
             // Without ZSteamSocket (Xbox / Game Pass builds) reading the ZSteamSocket hooks' attributes throws there, so they are
@@ -217,22 +218,30 @@ namespace FiresGhettoNetworkMod
         {
             static bool Prepare() => s_profile || s_sectors || s_links || s_echo || s_dedicated;
 
+            private static ProfilerMarker s_pm_ZNetUpdatePre; private static bool s_pm_ZNetUpdatePre_ok;
             [HarmonyPatch(typeof(ZNet), "Update"), HarmonyPrefix, HarmonyPriority(Priority.First)]
             static void Prefix()
             {
-                if (s_profile) ServerFrameProfile.NetBegin();
-                if (s_sectors) SectorChangeTracker.NextFrame();
+                using (FgnPm.Auto(ref s_pm_ZNetUpdatePre, ref s_pm_ZNetUpdatePre_ok, "FGN FgnHooks.ZNetUpdate.Prefix"))
+                {
+                    if (s_profile) ServerFrameProfile.NetBegin();
+                    if (s_sectors) SectorChangeTracker.NextFrame();
+                }
             }
 
+            private static ProfilerMarker s_pm_ZNetUpdatePost; private static bool s_pm_ZNetUpdatePost_ok;
             [HarmonyPatch(typeof(ZNet), "Update"), HarmonyPostfix, HarmonyPriority(Priority.Last)]
             static void Postfix(ZNet __instance)
             {
-                if (s_dedicated) RefPosAudit.Tick(__instance);
-                if (s_links) LinkController.ReportPeriodically(__instance);
-                if (s_echo) ConnectionEcho.SendEchoes(__instance);
-                if (s_echo) FgnVersionGate.Tick(__instance);
-                if (s_profile) ServerFrameProfile.NetEnd();
-                FgnPerf.Tick();
+                using (FgnPm.Auto(ref s_pm_ZNetUpdatePost, ref s_pm_ZNetUpdatePost_ok, "FGN FgnHooks.ZNetUpdate.Postfix"))
+                {
+                    if (s_dedicated) RefPosAudit.Tick(__instance);
+                    if (s_links) LinkController.ReportPeriodically(__instance);
+                    if (s_echo) ConnectionEcho.SendEchoes(__instance);
+                    if (s_echo) FgnVersionGate.Tick(__instance);
+                    if (s_profile) ServerFrameProfile.NetEnd();
+                    FgnPerf.Tick();
+                }
             }
         }
 
@@ -241,25 +250,33 @@ namespace FiresGhettoNetworkMod
         {
             static bool Prepare() => s_profile || s_zdoDelta || s_creatures || s_stations;
 
+            private static ProfilerMarker s_pm_ZdoManUpdatePre; private static bool s_pm_ZdoManUpdatePre_ok;
             [HarmonyPatch(typeof(ZDOMan), nameof(ZDOMan.Update)), HarmonyPrefix, HarmonyPriority(Priority.First)]
             static void Prefix()
             {
-                if (s_profile) ServerFrameProfile.SendBegin();
+                using (FgnPm.Auto(ref s_pm_ZdoManUpdatePre, ref s_pm_ZdoManUpdatePre_ok, "FGN FgnHooks.ZDOManUpdate.Prefix"))
+                {
+                    if (s_profile) ServerFrameProfile.SendBegin();
+                }
             }
 
+            private static ProfilerMarker s_pm_ZdoManUpdatePost; private static bool s_pm_ZdoManUpdatePost_ok;
             [HarmonyPatch(typeof(ZDOMan), nameof(ZDOMan.Update)), HarmonyPostfix, HarmonyPriority(Priority.Last)]
             static void Postfix(ZDOMan __instance)
             {
-                if (s_zdoDelta) ZDODeltaPatches.ZDOMan_Update_ForgetExpiredSnapshots(__instance);
-                if (s_creatures)
+                using (FgnPm.Auto(ref s_pm_ZdoManUpdatePost, ref s_pm_ZdoManUpdatePost_ok, "FGN FgnHooks.ZDOManUpdate.Postfix"))
                 {
-                    long perf = FgnPerf.Begin();
-                    CreatureOwnership.Balance(__instance);
-                    FgnPerf.End(FgnPerf.Point.CreatureBalance, perf);
+                    if (s_zdoDelta) ZDODeltaPatches.ZDOMan_Update_ForgetExpiredSnapshots(__instance);
+                    if (s_creatures)
+                    {
+                        long perf = FgnPerf.Begin();
+                        CreatureOwnership.Balance(__instance);
+                        FgnPerf.End(FgnPerf.Point.CreatureBalance, perf);
+                    }
+                    ResourceOwnership.Tick(__instance);   // 1.6.69 (returns at once with nothing pending)
+                    if (s_stations) StationRouter.ReleaseHeld();
+                    if (s_profile) ServerFrameProfile.SendEnd();
                 }
-                ResourceOwnership.Tick(__instance);   // 1.6.69 (returns at once with nothing pending)
-                if (s_stations) StationRouter.ReleaseHeld();
-                if (s_profile) ServerFrameProfile.SendEnd();
             }
         }
 
@@ -302,11 +319,15 @@ namespace FiresGhettoNetworkMod
         {
             static bool Prepare() => s_rates || s_scheduler;
 
+            private static ProfilerMarker s_pm_SendToPeers2Pre; private static bool s_pm_SendToPeers2Pre_ok;
             [HarmonyPatch(typeof(ZDOMan), "SendZDOToPeers2"), HarmonyPrefix]
             static bool Prefix(ZDOMan __instance, ref float dt)
             {
-                if (s_rates) NetworkingRatesGroup.AdjustUpdateInterval(ref dt);
-                return !s_scheduler || SendScheduler.SendZDOToPeers2_Prefix(__instance);
+                using (FgnPm.Auto(ref s_pm_SendToPeers2Pre, ref s_pm_SendToPeers2Pre_ok, "FGN FgnHooks.ZDOManSendZDOToPeers2.Prefix"))
+                {
+                    if (s_rates) NetworkingRatesGroup.AdjustUpdateInterval(ref dt);
+                    return !s_scheduler || SendScheduler.SendZDOToPeers2_Prefix(__instance);
+                }
             }
         }
 
@@ -315,17 +336,25 @@ namespace FiresGhettoNetworkMod
         {
             static bool Prepare() => s_zdoDelta || s_heartbeat || s_rates;
 
+            private static ProfilerMarker s_pm_SendZdosPre; private static bool s_pm_SendZdosPre_ok;
             [HarmonyPatch(typeof(ZDOMan), "SendZDOs"), HarmonyPrefix, HarmonyPriority(Priority.Last)]
             static void Prefix(ZDOMan.ZDOPeer peer, bool flush)
             {
-                if (s_zdoDelta) ZDODeltaPatches.SendZDOs_Prefix(peer, flush);
-                if (s_heartbeat) SendZDOsHeartbeatDiagnostic.SendZDOs_Heartbeat_Prefix(peer, flush);
+                using (FgnPm.Auto(ref s_pm_SendZdosPre, ref s_pm_SendZdosPre_ok, "FGN FgnHooks.ZDOManSendZDOs.Prefix"))
+                {
+                    if (s_zdoDelta) ZDODeltaPatches.SendZDOs_Prefix(peer, flush);
+                    if (s_heartbeat) SendZDOsHeartbeatDiagnostic.SendZDOs_Heartbeat_Prefix(peer, flush);
+                }
             }
 
+            private static ProfilerMarker s_pm_SendZdosPost; private static bool s_pm_SendZdosPost_ok;
             [HarmonyPatch(typeof(ZDOMan), "SendZDOs"), HarmonyPostfix]
             static void Postfix(ZDOMan.ZDOPeer peer, bool flush)
             {
-                if (s_zdoDelta) ZDODeltaPatches.SendZDOs_Postfix(peer, flush);
+                using (FgnPm.Auto(ref s_pm_SendZdosPost, ref s_pm_SendZdosPost_ok, "FGN FgnHooks.ZDOManSendZDOs.Postfix"))
+                {
+                    if (s_zdoDelta) ZDODeltaPatches.SendZDOs_Postfix(peer, flush);
+                }
             }
 
             [HarmonyPatch(typeof(ZDOMan), "SendZDOs"), HarmonyTranspiler]
@@ -338,15 +367,19 @@ namespace FiresGhettoNetworkMod
         {
             static bool Prepare() => s_ownershipV3 || s_ownershipV2;
 
+            private static ProfilerMarker s_pm_ReleaseNearbyPre; private static bool s_pm_ReleaseNearbyPre_ok;
             [HarmonyPatch(typeof(ZDOMan), "ReleaseNearbyZDOS"), HarmonyPrefix]
             static bool Prefix(ZDOMan __instance, Vector3 refPosition, long uid)
             {
-                long perf = FgnPerf.Begin();
-                bool runOriginal = true;
-                if (s_ownershipV3) runOriginal &= ServerOwnershipPatchesV3.ReleaseNearbyZDOS_Prefix(__instance, refPosition, uid);
-                if (s_ownershipV2) runOriginal &= ServerOwnershipPatches.ReleaseNearbyZDOS_Prefix(__instance, refPosition, uid);
-                FgnPerf.End(FgnPerf.Point.ReleaseNearby, perf);
-                return runOriginal;
+                using (FgnPm.Auto(ref s_pm_ReleaseNearbyPre, ref s_pm_ReleaseNearbyPre_ok, "FGN FgnHooks.ZDOManReleaseNearbyZDOS.Prefix"))
+                {
+                    long perf = FgnPerf.Begin();
+                    bool runOriginal = true;
+                    if (s_ownershipV3) runOriginal &= ServerOwnershipPatchesV3.ReleaseNearbyZDOS_Prefix(__instance, refPosition, uid);
+                    if (s_ownershipV2) runOriginal &= ServerOwnershipPatches.ReleaseNearbyZDOS_Prefix(__instance, refPosition, uid);
+                    FgnPerf.End(FgnPerf.Point.ReleaseNearby, perf);
+                    return runOriginal;
+                }
             }
         }
 
@@ -443,17 +476,25 @@ namespace FiresGhettoNetworkMod
         {
             static bool Prepare() => s_profile || s_serverAuthority;
 
+            private static ProfilerMarker s_pm_ZsUpdatePre; private static bool s_pm_ZsUpdatePre_ok;
             [HarmonyPatch(typeof(ZoneSystem), "Update"), HarmonyPrefix, HarmonyPriority(Priority.First)]
             static void Prefix()
             {
-                if (s_profile) ServerFrameProfile.ZoneBegin();
+                using (FgnPm.Auto(ref s_pm_ZsUpdatePre, ref s_pm_ZsUpdatePre_ok, "FGN FgnHooks.ZoneSystemUpdate.Prefix"))
+                {
+                    if (s_profile) ServerFrameProfile.ZoneBegin();
+                }
             }
 
+            private static ProfilerMarker s_pm_ZsUpdatePost; private static bool s_pm_ZsUpdatePost_ok;
             [HarmonyPatch(typeof(ZoneSystem), "Update"), HarmonyPostfix, HarmonyPriority(Priority.Last)]
             static void Postfix(ZoneSystem __instance)
             {
-                if (s_serverAuthority) ServerAuthorityPatches.ZoneSystem_Update_Postfix(__instance);
-                if (s_profile) ServerFrameProfile.ZoneEnd();
+                using (FgnPm.Auto(ref s_pm_ZsUpdatePost, ref s_pm_ZsUpdatePost_ok, "FGN FgnHooks.ZoneSystemUpdate.Postfix"))
+                {
+                    if (s_serverAuthority) ServerAuthorityPatches.ZoneSystem_Update_Postfix(__instance);
+                    if (s_profile) ServerFrameProfile.ZoneEnd();
+                }
             }
         }
 

@@ -54,6 +54,7 @@ namespace FiresGhettoNetworkMod
         private const float ProbeStartHeightAboveObject = 2f;
         private const float ProbeMaxDistance = 8f;
         private const float MaxCartTiltDegrees = 45f;   // 1.5.86
+        private const float SupportAboveTolerance = 0.05f;   // 1.6.105 (= FF 0.1.166): a support may sit at most 5 cm above the object's pivot; anything higher is a ceiling
 
         [HarmonyPatch(typeof(Character), "UnderWorldCheck")]
         [HarmonyTranspiler]
@@ -156,14 +157,18 @@ namespace FiresGhettoNetworkMod
             Transform own = self != null ? self.transform : null;
             int n = Physics.RaycastNonAlloc(point + Vector3.up * ProbeStartHeightAboveObject, Vector3.down, s_hits,
                                             ProbeMaxDistance, SolidSurface.Mask(), QueryTriggerInteraction.Ignore);
-            float best = float.MaxValue, bestY = heightmapHeight;
+            float best = float.MaxValue, bestY = heightmapHeight; string bestName = null;   // 1.6.105: the name of the hit actually used (was s_hits[0], any hit)
             for (int i = 0; i < n; i++)
             {
                 var c = s_hits[i].collider;
                 if (c == null || (own != null && c.transform.IsChildOf(own))) continue;
-                if (s_hits[i].distance < best) { best = s_hits[i].distance; bestY = s_hits[i].point.y; }
+                // 1.6.105 ([generator], lead 11-16; the same rule as FF 0.1.166's client copy, FF GroundSnapPatches.cs:90/:198): the ray starts 2 m ABOVE the
+                // object, so a surface over it (an ice plate, a dock deck) was taken as its support and vanilla's rescue lifted the object up onto it, again at
+                // every check (Fire's log 11-16: fish climbing to y 43-51 under the docks). A support is only a surface at or just below the object (5 cm).
+                if (s_hits[i].point.y > point.y + SupportAboveTolerance) continue;
+                if (s_hits[i].distance < best) { best = s_hits[i].distance; bestY = s_hits[i].point.y; bestName = c.name; }
             }
-            if (best < float.MaxValue) { Why(self, point, $"skip: resting on {s_hits[0].collider?.name ?? "a surface"} at {bestY:0.0}, not the terrain"); return bestY; }
+            if (best < float.MaxValue) { Why(self, point, $"skip: resting on {bestName ?? "a surface"} at {bestY:0.0}, not the terrain"); return bestY; }
 
             // 1.5.86 (Fire 10-27: "players purposely wedge carts onto hangers on the wall ... bring them inside of buildings or barns or
             // up ramps ... the push-up logic ... should only ever run if the cart is sitting directly on terrain"): nothing under it, but
@@ -279,7 +284,7 @@ namespace FiresGhettoNetworkMod
             Vector3 up = Vector3.up * (deepest + 0.05f);
             own.position += up;
             var body = cart.GetComponent<Rigidbody>();
-            if (body != null) { body.position += up; body.linearVelocity = Vector3.zero; }
+            if (body != null) { body.position += up; if (!body.isKinematic) body.linearVelocity = Vector3.zero; }   // 1.6.106 (= FF 0.1.166 :311): a held (kinematic) body takes no velocity (Unity warns)
             Why(self, point, $"snapped:{line} lifted {deepest + 0.05f:0.00} m");
             return own.position.y;   // vanilla: pos.y - this = 0, no second lift
         }

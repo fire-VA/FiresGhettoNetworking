@@ -53,6 +53,7 @@ namespace FiresGhettoNetworkMod
             internal float LastMove, Added;
             internal string State = "new";   // FgnApi.GetKeepAliveState: active, covered, settled, refused-cap, refused-frame, refused-memory, gone, off
             internal bool Pinned;            // 1.5.82: never idle-settles
+            internal bool Exempt;            // 1.6.108 (Fire 11-19: any API caller, no FiresCompanions needed): no companion cap, no idle settle, counts with Cap 0; guards still apply; never takes companions
         }
 
         // 1.5.82: a homestead area (FgnApi.AddHomestead), keyed by its centre
@@ -72,6 +73,8 @@ namespace FiresGhettoNetworkMod
         private static readonly Dictionary<string, Entry> s_entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
         private static readonly List<Entry> s_ordered = new List<Entry>();
         private static readonly List<Vector3> s_points = new List<Vector3>();
+        private static readonly List<Vector3> s_companionPoints = new List<Vector3>();   // 1.6.108: s_points minus exempt (API) points: only these take / hold companions
+        private static int s_exempt;   // 1.6.108: registered exempt entries (the Update gate runs while any exist, even with Cap 0)
         private static readonly List<Vector2s> s_peerZones = new List<Vector2s>();
         private static float s_nextTick, s_frameMs, s_overSince = -1f, s_nextSettle, s_nextLog;
         private static int s_allowed = int.MaxValue;
@@ -202,6 +205,16 @@ namespace FiresGhettoNetworkMod
             return false;
         }
 
+        /// <summary>1.6.108: an API caller's area (FgnApi.AddKeepAlive with exempt = true): needs no owner-mod settings, skips the companion cap and the
+        /// idle settle; FGN's frame / memory guards and Server-Side Simulation still apply. A repeat call with the same id updates it.</summary>
+        internal static bool Add(string id, Func<Vector3?> where, ZDOID zdo, bool pinned, bool exempt)
+        {
+            if (!Add0(id, where, zdo)) return false;
+            Entry e = s_entries[id]; e.Pinned = pinned || exempt;
+            if (exempt != e.Exempt) { e.Exempt = exempt; s_exempt += exempt ? 1 : -1; LoggerOptions.LogInfo($"[KeepAlive] API area '{id}' {(exempt ? "added (exempt: no companion cap / idle settle; guards apply)" : "is a companion area again")}"); }
+            return true;
+        }
+
         private static bool Add0(string id, Func<Vector3?> where, ZDOID zdo)
         {
             if (string.IsNullOrEmpty(id) || where == null) return false;
@@ -219,6 +232,7 @@ namespace FiresGhettoNetworkMod
         internal static bool Remove(string id)
         {
             if (string.IsNullOrEmpty(id) || !s_entries.TryGetValue(id, out Entry e)) return false;
+            if (e.Exempt) { s_exempt--; LoggerOptions.LogInfo($"[KeepAlive] API area '{id}' removed"); }   // 1.6.108
             s_entries.Remove(id);
             s_ordered.Remove(e);
             return true;
@@ -226,7 +240,7 @@ namespace FiresGhettoNetworkMod
 
         internal static void Clear()
         {
-            s_entries.Clear(); s_ordered.Clear(); s_points.Clear(); s_held.Clear();
+            s_entries.Clear(); s_ordered.Clear(); s_points.Clear(); s_held.Clear(); s_companionPoints.Clear(); s_exempt = 0;   // 1.6.108: + companion points / exempt count
             s_homes.Clear(); s_homePoints = s_homeActive = 0;
             s_allowed = int.MaxValue; s_guard = "ok"; s_overSince = -1f; s_frameMs = 0f;
         }
@@ -240,9 +254,9 @@ namespace FiresGhettoNetworkMod
             float now = Time.realtimeSinceStartup;
             if (now < s_nextTick) return;
             s_nextTick = now + TickSeconds;
-            if ((Cap <= 0 && HomeCap <= 0) || ZNet.instance == null || !ZNet.instance.IsDedicated() || !(FiresGhettoNetworkMod.ConfigEnableServerAuthority?.Value ?? false))
+            if ((Cap <= 0 && HomeCap <= 0 && s_exempt <= 0) || ZNet.instance == null || !ZNet.instance.IsDedicated() || !(FiresGhettoNetworkMod.ConfigEnableServerAuthority?.Value ?? false))   // 1.6.108: + exempt API areas
             {
-                s_points.Clear();
+                s_points.Clear(); s_companionPoints.Clear();
                 return;
             }
             UpdateGuard(now);
@@ -323,9 +337,9 @@ namespace FiresGhettoNetworkMod
             s_peerZones.Clear();
             foreach (ZNetPeer peer in ZNet.instance.GetPeers())
                 if (peer != null && peer.IsReady()) s_peerZones.Add(FgnRing.Sector(peer.GetRefPos()));
-            s_points.Clear();
+            s_points.Clear(); s_companionPoints.Clear();
             BuildHomePoints();
-            int limit = s_homePoints + Math.Min(Cap, Math.Max(0, s_allowed - s_homePoints));
+            int compLimit = Math.Min(Cap, Math.Max(0, s_allowed - s_homePoints)), comp = 0;   // 1.6.108: companion areas counted apart from exempt API areas
             int idleSeconds = s_idleMinutes * 60;
             // Core sends one point per AREA (its anchor companion; the others in that area ride free), already >= 2 zones apart, so
             // points are not merged with each other here; a point only folds into a PLAYER's area, where it costs nothing extra.
@@ -339,12 +353,19 @@ namespace FiresGhettoNetworkMod
                 if (!e.Pinned && idleSeconds > 0 && now - e.LastMove > idleSeconds) { e.State = "settled"; continue; }
                 Vector2s zone = FgnRing.Sector(p);
                 if (Near(zone, s_peerZones)) { e.State = "covered"; continue; }
-                if (s_points.Count >= limit)
+                if (e.Exempt)   // 1.6.108: an API area: no companion cap, but the frame / memory guards (s_allowed) still hold it back
                 {
-                    e.State = s_points.Count - s_homePoints < Cap ? (s_guard.StartsWith("memory") ? "refused-memory" : "refused-frame") : "refused-cap";
+                    if (s_points.Count >= s_allowed) { e.State = s_guard.StartsWith("memory") ? "refused-memory" : "refused-frame"; continue; }
+                    s_points.Add(p);
+                    e.State = "active";
                     continue;
                 }
-                s_points.Add(p);
+                if (comp >= compLimit || s_points.Count >= s_allowed)
+                {
+                    e.State = comp < Cap ? (s_guard.StartsWith("memory") ? "refused-memory" : "refused-frame") : "refused-cap";
+                    continue;
+                }
+                s_points.Add(p); s_companionPoints.Add(p); comp++;
                 e.State = "active";
             }
         }
@@ -405,7 +426,7 @@ namespace FiresGhettoNetworkMod
             int near = SimDistance.Near();
             s_candidates.Clear();
             var seen = new HashSet<ZDOID>();
-            foreach (Vector3 p in s_points)
+            foreach (Vector3 p in s_companionPoints)   // 1.6.108: companion areas only (an API area never takes companions)
             {
                 s_scan.Clear();
                 ZDOMan.instance.FindSectorObjects(FgnRing.Sector(p), new SimulationDistance(MergeZones, 0), s_scan);
@@ -451,7 +472,7 @@ namespace FiresGhettoNetworkMod
 
         private static bool IsKept(Vector2s zone)
         {
-            foreach (Vector3 p in s_points) if (SimDistance.ZoneInRadius(FgnRing.Sector(p), zone, MergeZones)) return true;
+            foreach (Vector3 p in s_companionPoints) if (SimDistance.ZoneInRadius(FgnRing.Sector(p), zone, MergeZones)) return true;   // 1.6.108: companion areas only
             return false;
         }
 
@@ -466,8 +487,10 @@ namespace FiresGhettoNetworkMod
         /// refused-frame, refused-memory, gone (its position is null), off (feature off / not a dedicated server), unknown.</summary>
         internal static string StateOf(string id)
         {
-            if (Cap <= 0 || ZNet.instance == null || !ZNet.instance.IsDedicated()) return "off";
-            return id != null && s_entries.TryGetValue(id, out Entry e) ? e.State : "unknown";
+            if (ZNet.instance == null || !ZNet.instance.IsDedicated()) return "off";
+            if (id == null || !s_entries.TryGetValue(id, out Entry e)) return Cap <= 0 ? "off" : "unknown";
+            if (e.Exempt) return (FiresGhettoNetworkMod.ConfigEnableServerAuthority?.Value ?? false) ? e.State : "off";   // 1.6.108: an API area is off only without Server-Side Simulation
+            return Cap <= 0 ? "off" : e.State;
         }
 
         internal static string StatusSegment() => Cap <= 0 && HomeCap <= 0 ? "off" : $"{s_points.Count}/{s_entries.Count} (cap {Cap}, guard {s_guard}, frame flips {s_frameFlips}), homesteads {s_homeActive}/{s_homes.Count} (cap {HomeCap}, {s_homePoints} point(s))";

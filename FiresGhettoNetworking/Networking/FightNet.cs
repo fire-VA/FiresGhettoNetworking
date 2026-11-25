@@ -61,13 +61,13 @@ namespace FiresGhettoNetworkMod
 
         internal static void InitConfig(ConfigFile config)
         {
-            ConfigHitCensus = config.Bind("14 - Diagnostics", "Fight Census Hit Latency", false,
+            ConfigHitCensus = config.Bind("14 - Diagnostics", "Fight Census Hit Latency", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("Debug log every 10 s: how long hits take from the attacker to the target's owner, and hits lost or dropped. "
                     + "Needs FGN Log Level Debug, and this key on for the attacker and the owner. Read at start: turning it on needs a restart."));
-            ConfigStaggerCensus = config.Bind("14 - Diagnostics", "Fight Census Stagger And Knockback", false,
+            ConfigStaggerCensus = config.Bind("14 - Diagnostics", "Fight Census Stagger And Knockback", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("Debug log every 10 s: how long stagger and knockback take to show after a hit, on the owner and on the attacker. "
                     + "Needs FGN Log Level Debug. Read at start: turning it on needs a restart."));
-            ConfigFightFirst = config.Bind("04 - Networking", "Fight Traffic First", false,
+            ConfigFightFirst = config.Bind("04 - Networking", "Fight Traffic First", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("Your own character, creatures in a fight, projectiles, and hits are sent ahead of other world updates. "
                     + "Nothing is held back: other updates still go in the same send, and every fourth send keeps the game's order. "
                     + "Read at start: turning it on needs a restart."));

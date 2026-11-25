@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -86,15 +87,20 @@ namespace FiresGhettoNetworkMod
             s_zoneTicksEver += elapsed;
         }
 
+        private static ProfilerMarker s_pm_SceneBegin; private static bool s_pm_SceneBegin_ok;
         [HarmonyPatch(typeof(ZNetScene), "Update"), HarmonyPrefix, HarmonyPriority(Priority.First)]
-        static void SceneBegin() { NextFrame(); s_sceneStart = Stopwatch.GetTimestamp(); }
+        static void SceneBegin() { using (FgnPm.Auto(ref s_pm_SceneBegin, ref s_pm_SceneBegin_ok, "FGN ServerFrameProfile.SceneBegin")) { NextFrame(); s_sceneStart = Stopwatch.GetTimestamp(); } }
 
+        private static ProfilerMarker s_pm_SceneEnd; private static bool s_pm_SceneEnd_ok;
         [HarmonyPatch(typeof(ZNetScene), "Update"), HarmonyPostfix, HarmonyPriority(Priority.Last)]
         static void SceneEnd()
         {
-            long elapsed = Stopwatch.GetTimestamp() - s_sceneStart;
-            s_sceneTicks += elapsed;
-            s_sceneTicksEver += elapsed;
+            using (FgnPm.Auto(ref s_pm_SceneEnd, ref s_pm_SceneEnd_ok, "FGN ServerFrameProfile.SceneEnd"))
+            {
+                long elapsed = Stopwatch.GetTimestamp() - s_sceneStart;
+                s_sceneTicks += elapsed;
+                s_sceneTicksEver += elapsed;
+            }
         }
 
         /// <summary>Running totals since the server started, for the time spent in each subsystem between two points in time.</summary>

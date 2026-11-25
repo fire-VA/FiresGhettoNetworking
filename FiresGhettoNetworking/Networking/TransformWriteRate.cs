@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
@@ -33,6 +33,66 @@ namespace FiresGhettoNetworkMod
             public float LastWrite;
         }
 
+        // 1.6.89 N27b ([fgn] review): floaters are registered when their Floating is enabled (and dropped when it is disabled), in their own small
+        // table, so non-floaters never get an entry and OwnerSync does no lookup at all while no loot floats. s_tracked stays fish-only.
+        private sealed class FloatState
+        {
+            public Floating Floater;
+            public bool Settled, HasWritten;
+            public Vector3 WrittenPos;
+            public Quaternion WrittenRot;
+            public float WrittenAt;
+        }
+        private const int MaxFloaters = 2048;
+        private static readonly Dictionary<ZSyncTransform, FloatState> s_floaters = new Dictionary<ZSyncTransform, FloatState>();
+
+        [HarmonyPatch]
+        internal static class FloaterRegistry
+        {
+            [HarmonyPatch(typeof(Floating), "OnEnable"), HarmonyPostfix]
+            private static void Enabled(Floating __instance)
+            {
+                if (__instance == null || !FloatOn) return;
+                // loot only: an ItemDrop with Floating; never fish (their own rate cap), ships, carts or creatures
+                if (__instance.GetComponent<ItemDrop>() == null || __instance.GetComponent<Fish>() != null || __instance.GetComponent<Ship>() != null
+                    || __instance.GetComponent<Vagon>() != null || __instance.GetComponent<Character>() != null) return;
+                ZSyncTransform sync = __instance.GetComponent<ZSyncTransform>();
+                if (sync == null || s_floaters.ContainsKey(sync)) return;
+                if (s_floaters.Count >= MaxFloaters) SweepFloaters();
+                if (s_floaters.Count >= MaxFloaters) return;   // bounded: past the cap a new floater simply writes as vanilla
+                s_floaters[sync] = new FloatState { Floater = __instance };
+            }
+
+            [HarmonyPatch(typeof(Floating), "OnDisable"), HarmonyPostfix]
+            private static void Disabled(Floating __instance)
+            {
+                if (__instance == null || s_floaters.Count == 0) return;
+                ZSyncTransform sync = __instance.GetComponent<ZSyncTransform>();
+                if (sync != null) s_floaters.Remove(sync);
+            }
+        }
+
+        private static void SweepFloaters()
+        {
+            var gone = new List<ZSyncTransform>();
+            foreach (var pair in s_floaters) if (pair.Key == null || pair.Value.Floater == null) gone.Add(pair.Key);
+            for (int i = 0; i < gone.Count; i++) s_floaters.Remove(gone[i]);
+        }
+
+        // ---- 1.6.89 ([generator], round-2 N27b, lead + [fgn] 11-11): floating item deadband ----
+        // A dropped item floating on water (ItemDrop + Floating) is pushed by the waves every physics step (Floating.cs:134-160) and never rests, so
+        // vanilla OwnerSync writes its position / velocity every frame, a data revision for every player in range (the fish case, for loot).
+        // While it floats, its write is skipped until it has moved FloatMoveMeters or turned FloatTurnDeg since the last written transform, or
+        // FloatHeartbeatSeconds passed (so the resting state always converges). The moment it stops floating (picked up, beached: Floating.HaveLiquidLevel
+        // false) vanilla writes at once. Non-owners extrapolate with the last WRITTEN velocity for up to 2 s (ZSyncTransform.cs:486-492), so the first
+        // skipped tick writes velocity zero once ("settle"): other screens then hold the item still instead of drifting it.
+        // Player-visible cost: on other players' screens a floating item moves in smoothed steps of up to 10 cm / 2 s instead of every wave.
+        public static ConfigEntry<bool> ConfigFloatDeadband, ConfigVerifyFloat;
+        private const float FloatMoveMeters = 0.10f, FloatTurnDeg = 5f, FloatHeartbeatSeconds = 2f;
+        private static int c_floatSkipped, c_floatWritten, c_floatSettles, c_floatLanded, c_floatVerifyBad;
+        private static float s_nextFloatCensus;
+        internal static bool FloatOn => ConfigFloatDeadband != null && ConfigFloatDeadband.Value;
+
         private static readonly Dictionary<ZSyncTransform, Tracked> s_tracked = new Dictionary<ZSyncTransform, Tracked>();
         private static readonly HashSet<int> s_prefabs = new HashSet<int>();
         private static string s_parsedFrom;
@@ -52,6 +112,71 @@ namespace FiresGhettoNetworkMod
             ConfigWritesPerSecond = config.Bind("04 - Networking", "Transform Writes Per Second", 10f,
                 Cfg.Adv("Position updates per second for listed objects.",
                     new AcceptableValueRange<float>(2f, 120f)));
+
+            ConfigFloatDeadband = config.Bind("04 - Networking", "Floating Item Deadband", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
+                Cfg.Adv("Items floating on water stop sending every wave: their position goes out when they have drifted 10 cm or turned 5 degrees, at least every 2 s, and at once when they wash ashore or are picked up. Other players see floating loot move in small smoothed steps; less network and server work."));
+            ConfigFloatDeadband.SettingChanged += (s, e) => ZSyncHookGate.Refresh("Floating Item Deadband changed");
+            ConfigVerifyFloat = config.Bind("04 - Networking", "Verify Floating Item Deadband", false,
+                Cfg.Adv("Testing aid: on every skipped write checks that the item's saved position is still within 10 cm of where it floats; misses are counted in the Debug census."));
+        }
+
+        /// <summary>1.6.89 N27b: true when this owned floating item's write is skipped this tick (see the note at the fields).</summary>
+        internal static bool FloaterSkip(ZSyncTransform sync, ZNetView nview, bool wasOwner)
+        {
+            // cheapest first ([fgn] review): no floaters = no work; otherwise one hash test, and only floaters have entries
+            if (!FloatOn || s_floaters.Count == 0 || (object)sync == null || !s_floaters.TryGetValue(sync, out FloatState t)) return false;
+            if (nview == null || !nview.IsValid() || !nview.IsOwner() || !wasOwner) return false;   // first owned tick: vanilla
+            if (t.Floater == null || !t.Floater.HaveLiquidLevel() || IsHooked(nview))
+            {
+                if (t.Settled) c_floatLanded++;   // ashore / picked up after skipping: write at once
+                t.Settled = false; t.HasWritten = false;
+                return false;
+            }
+            Transform tr = sync.transform;
+            Vector3 pos = tr.position; Quaternion rot = tr.rotation;
+            float now = Time.unscaledTime;
+            bool near = t.HasWritten && (pos - t.WrittenPos).sqrMagnitude < FloatMoveMeters * FloatMoveMeters
+                && Quaternion.Angle(rot, t.WrittenRot) < FloatTurnDeg && now - t.WrittenAt < FloatHeartbeatSeconds;
+            if (!near)
+            {
+                t.HasWritten = true; t.WrittenPos = pos; t.WrittenRot = rot; t.WrittenAt = now; t.Settled = false;
+                c_floatWritten++;
+                FloatCensus(now);
+                return false;   // vanilla writes position, rotation and the real velocity
+            }
+            if (!t.Settled)
+            {
+                // the first skipped tick: observers extrapolate with the last written velocity, so it goes out as zero once
+                ZDO zdo = nview.GetZDO();
+                if (zdo.GetVec3(ZDOVars.s_velHash, Vector3.zero).sqrMagnitude > 0f) zdo.Set(ZDOVars.s_velHash, Vector3.zero);
+                t.Settled = true;
+                c_floatSettles++;
+            }
+            c_floatSkipped++;
+            if (ConfigVerifyFloat != null && ConfigVerifyFloat.Value && (nview.GetZDO().GetPosition() - pos).sqrMagnitude > FloatMoveMeters * FloatMoveMeters * 1.21f) c_floatVerifyBad++;
+            FloatCensus(now);
+            return true;
+        }
+
+        private static Tracked Entry(ZSyncTransform sync)
+        {
+            if (!s_tracked.TryGetValue(sync, out var tracked))
+            {
+                if (s_tracked.Count >= MaxTracked) Sweep();
+                tracked = new Tracked { View = sync.GetComponent<ZNetView>(), LastWrite = float.NegativeInfinity };
+                s_tracked[sync] = tracked;
+            }
+            return tracked;
+        }
+
+        private static void FloatCensus(float now)
+        {
+            if (now < s_nextFloatCensus) return;
+            s_nextFloatCensus = now + 30f;
+            if (c_floatSkipped + c_floatWritten == 0) return;
+            LoggerOptions.LogDebug($"[FloatDeadband] last 30 s: {c_floatSkipped} floating item write(s) skipped, {c_floatWritten} written (moved 10 cm / turned 5 deg / 2 s heartbeat), {c_floatSettles} settle(s) to zero velocity, {c_floatLanded} written at once on leaving the water"
+                + (ConfigVerifyFloat != null && ConfigVerifyFloat.Value ? $", verify misses {c_floatVerifyBad}" : "") + $"; {s_floaters.Count} floating item(s) registered");
+            c_floatSkipped = c_floatWritten = c_floatSettles = c_floatLanded = c_floatVerifyBad = 0;
         }
 
         /// <summary>
@@ -60,10 +185,12 @@ namespace FiresGhettoNetworkMod
         /// by clients.
         /// </summary>
         // Attached / detached by ZSyncHookGate (only while one of its three features can act), not by PatchAll.
-        public static bool OwnerSync_Prefix(ZSyncTransform __instance, Rigidbody ___m_body, ZNetView ___m_nview)
+        public static bool OwnerSync_Prefix(ZSyncTransform __instance, Rigidbody ___m_body, ZNetView ___m_nview, bool ___m_wasOwner)
         {
             if (ServerAuthorityPatches.TryRescueBelowKillPlane(__instance, ___m_body)) return false;
             if (HoldBack(__instance)) return false;
+            if (IdleCreatureDeadband.Skip(__instance, ___m_body, ___m_nview, ___m_wasOwner)) return false;   // 1.6.85 (row 38): idle creature jitter under 2 cm / 1 deg
+            if (FloaterSkip(__instance, ___m_nview, ___m_wasOwner)) return false;   // 1.6.89 N27b: floating loot under 10 cm / 5 deg, 2 s heartbeat
             // Vanilla's write goes ahead: a moved player position is stamped for other players' Remote Motion.
             RemoteMotion.Stamp(__instance, ___m_nview, ___m_body);
             return true;
@@ -74,12 +201,7 @@ namespace FiresGhettoNetworkMod
         {
             if (ConfigEnabled == null || !ConfigEnabled.Value || (object)sync == null) return false;
 
-            if (!s_tracked.TryGetValue(sync, out var tracked))
-            {
-                if (s_tracked.Count >= MaxTracked) Sweep();
-                tracked = new Tracked { View = sync.GetComponent<ZNetView>(), LastWrite = float.NegativeInfinity };
-                s_tracked[sync] = tracked;
-            }
+            Tracked tracked = Entry(sync);
             // An object whose view is not ready yet has no prefab to match, and answering "not ours" then would stick
             // for its whole life, so the question is left open until there is something to answer it with.
             if (!tracked.Decided)

@@ -4,6 +4,7 @@ using System.Text;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -74,7 +75,7 @@ namespace FiresGhettoNetworkMod
 
         internal static void InitConfig(ConfigFile config)
         {
-            ConfigHysteresis = config.Bind(Section, "Ownership Move Hysteresis", false,
+            ConfigHysteresis = config.Bind(Section, "Ownership Move Hysteresis", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("With 'Balance Creature Ownership' on: a lower-ping player takes an idle creature only after being better by the ping margin for 'Ownership Move Confirm Seconds' in a row (half the margin keeps the streak), twice the margin to send it back to the player it just left, and each repeat move within 2 min doubles the 30 s hold (max 4 min). Fights and the touch rule are not slowed. Off = the old 2-pass rule."));
             ConfigConfirmSeconds = config.Bind(Section, "Ownership Move Confirm Seconds", 6f,
                 Cfg.Adv("How long a lower-ping player must stay better before an idle creature moves to them (Ownership Move Hysteresis).",
@@ -82,7 +83,7 @@ namespace FiresGhettoNetworkMod
             ConfigReturnPenaltySeconds = config.Bind(Section, "Ownership Return Penalty Seconds", 120f,
                 Cfg.Adv("For this long after a move, sending the creature back to the player it came from needs twice the ping margin (Ownership Move Hysteresis).",
                     new AcceptableValueRange<float>(0f, 600f)));
-            ConfigIdleGate = config.Bind(Section, "Ownership Idle Gate", false,
+            ConfigIdleGate = config.Bind(Section, "Ownership Idle Gate", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("With 'Balance Creature Ownership' on: skip the balancer while no two players are close enough to share an area, and never move a creature for ping while it is idle (not fighting and unchanged for 'Ownership Idle Seconds'). Fights and the touch rule still move at once."));
             ConfigIdleSeconds = config.Bind(Section, "Ownership Idle Seconds", 10f,
                 Cfg.Adv("A creature whose owner wrote no change to it (position, rotation, any value) for this long counts as idle (Ownership Idle Gate).",
@@ -259,11 +260,13 @@ namespace FiresGhettoNetworkMod
 
         // ------------------------------------------------------------------ census hooks (attached only when a key is on at start)
 
+        private static ProfilerMarker s_pm_OsReleaseBegin; private static bool s_pm_OsReleaseBegin_ok;
         [HarmonyPatch(typeof(ZDOMan), "ReleaseNearbyZDOS"), HarmonyPrefix, HarmonyPriority(Priority.First)]
-        static void ReleaseBegin() { if (s_live) s_inRelease++; }
+        static void ReleaseBegin() { using (FgnPm.Auto(ref s_pm_OsReleaseBegin, ref s_pm_OsReleaseBegin_ok, "FGN OwnershipSteady.ReleaseBegin")) { if (s_live) s_inRelease++; } }
 
+        private static ProfilerMarker s_pm_OsReleaseEnd; private static bool s_pm_OsReleaseEnd_ok;
         [HarmonyPatch(typeof(ZDOMan), "ReleaseNearbyZDOS"), HarmonyFinalizer]
-        static void ReleaseEnd() { if (s_inRelease > 0) s_inRelease--; }
+        static void ReleaseEnd() { using (FgnPm.Auto(ref s_pm_OsReleaseEnd, ref s_pm_OsReleaseEnd_ok, "FGN OwnershipSteady.ReleaseEnd")) { if (s_inRelease > 0) s_inRelease--; } }
 
         [HarmonyPatch(typeof(ZDOMan), "RPC_ZDOData"), HarmonyPrefix, HarmonyPriority(Priority.First)]
         static void ZdoDataBegin() { if (s_live) s_inZdoData++; }

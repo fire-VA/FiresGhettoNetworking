@@ -99,6 +99,7 @@ namespace FiresGhettoNetworkMod
 
         private static void OnEcho(ZRpc rpc, long stamp)
         {
+            if (!HandshakeSafety.EchoAllowed(rpc, "echo")) return;   // 1.6.88 N31: open before join, at most 4 a second per connection
             FgnVersionGate.NoteServerEcho();
             RoundTripTrace.AnswerLeg leg = RoundTripTrace.BeginAnswerLeg(rpc);
             rpc.Invoke(ReplyRpc, stamp, Protocol);
@@ -107,6 +108,7 @@ namespace FiresGhettoNetworkMod
 
         private static void OnReply(ZRpc rpc, long stamp, int protocol)
         {
+            if (!HandshakeSafety.EchoAllowed(rpc, "echo reply")) return;   // 1.6.88 N31
             var peer = PeerOf(rpc);
             if (peer == null || !s_echoes.TryGetValue(peer, out var echo) || stamp != echo.PendingStamp) return;
             RoundTripTrace.NoteEchoAnswered(peer, rpc, stamp);

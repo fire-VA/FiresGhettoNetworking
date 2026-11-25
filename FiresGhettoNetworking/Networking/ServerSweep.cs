@@ -3,6 +3,7 @@ using System.Diagnostics;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -49,21 +50,25 @@ namespace FiresGhettoNetworkMod
 
         public static void InitConfig(ConfigFile config)
         {
-            ConfigSpread = config.Bind("10 - Server Authority", "Spread Server Ownership Sweep", false,
+            ConfigSpread = config.Bind("10 - Server Authority", "Spread Server Ownership Sweep", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("Dedicated server, broad server ownership: the 2-second ownership pass is spread over the next frames within 'Server Sweep Budget Ms' instead of one long frame. No object waits more than 'Server Sweep Max Delay'. Restart to turn on."));
             ConfigBudgetMs = config.Bind("10 - Server Authority", "Server Sweep Budget Ms", 1f,
                 Cfg.Adv("Milliseconds per server frame for the spread ownership pass.", new AcceptableValueRange<float>(0.25f, 8f)));
             ConfigMaxDelay = config.Bind("10 - Server Authority", "Server Sweep Max Delay", 0.5f,
                 Cfg.Adv("Seconds: the longest any object of a pass may wait; then the rest runs in that frame. Kept under vanilla's 2 s pass interval.",
                     new AcceptableValueRange<float>(0.1f, MaxDelayCeilingSeconds)));
-            ConfigZoneGate = config.Bind("04 - Networking", "Hold Outer Ghost Zones On Full Queue", false,
+            ConfigZoneGate = config.Bind("04 - Networking", "Hold Outer Ghost Zones On Full Queue", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("Dedicated server: while a player's send queue is full, zones beyond their near area + 1 ring are generated a little later (at most 2 s). Zones a player is in or entering are never held. Restart to turn on."));
             ConfigCensus = config.Bind("14 - Diagnostics", "Server Sweep Census", false,
                 Cfg.Adv("Dedicated server, Log Level Debug: one [ServerSweep] line a minute with server frame ms (average, p99, worst), the spread sweep's deferrals and longest wait, and outer-zone holds with the queue size. Restart to turn on."));
         }
 
         /// <summary>Called by Ascend after InitConfig: patches only on a headless process with a key on.</summary>
-        internal static bool ShouldAttach() => AnyKeyOn && SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null;
+        internal static bool ShouldAttach() => AnyKeyOn && SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null;   // up to 1.6.97 (key on at start); kept for reference
+
+        /// <summary>1.6.98: Ascend attaches on every headless process whatever the keys say, so they can be turned on live; every hook
+        /// reads its key per call (with all three off: ZDOMan.Update postfix returns on an empty queue, the zone hooks on the key).</summary>
+        internal static bool ShouldAttachHeadless() => SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null;
 
         /// <summary>After Ascend's TryPatchAll: the spread queue is used only when its drain postfix is really on ZDOMan.Update,
         /// so a failed patch can never leave objects queued with nothing to run them.</summary>
@@ -132,7 +137,10 @@ namespace FiresGhettoNetworkMod
         {
             if (s_head >= s_items.Count) { ResetQueue(); return; }
             long start = Stopwatch.GetTimestamp();
-            long budget = (long)(Mathf.Clamp(ConfigBudgetMs?.Value ?? 1f, 0.25f, 8f) * Stopwatch.Frequency / 1000.0);
+            float keyMs = Mathf.Clamp(ConfigBudgetMs?.Value ?? 1f, 0.25f, 8f);
+            // 1.6.85 (row 22): deferrable work under the shared pool; a forced drain (the max-delay deadline) is exempt and keeps its own budget
+            if (!force && !FrameHeadroom.MayRun("sweep")) return;
+            long budget = (long)((force ? keyMs : FrameHeadroom.Take("sweep", keyMs, essential: false)) * Stopwatch.Frequency / 1000.0);
             float now = Time.realtimeSinceStartup;
             float maxDelay = MaxDelay();
             int frame = Time.frameCount;
@@ -172,6 +180,7 @@ namespace FiresGhettoNetworkMod
             }
 
             long spent = Stopwatch.GetTimestamp() - start;
+            FrameHeadroom.Used("sweep", spent);
             s_drainTicks += spent;
             if (spent > s_drainWorstTicks) s_drainWorstTicks = spent;
             if (force) s_forced++;
@@ -196,21 +205,25 @@ namespace FiresGhettoNetworkMod
         }
 
         // ZDOMan.Update runs vanilla's ReleaseZDOS (which queues) and then this, so a pass starts in the frame it was collected.
+        private static ProfilerMarker s_pm_SweepZdoUpdate; private static bool s_pm_SweepZdoUpdate_ok;
         [HarmonyPatch(typeof(ZDOMan), nameof(ZDOMan.Update)), HarmonyPostfix, HarmonyPriority(Priority.Low)]
         private static void ZDOMan_Update_Postfix(ZDOMan __instance)
         {
-            if (s_items.Count > 0)
+            using (FgnPm.Auto(ref s_pm_SweepZdoUpdate, ref s_pm_SweepZdoUpdate_ok, "FGN ServerSweep.ZDOMan_Update_Postfix"))
             {
-                // Key turned off mid-session (or no longer a dedi): finish what is queued now, then stay idle.
-                bool on = ConfigSpread != null && ConfigSpread.Value && IsDedi;
-                Drain(__instance, !on);
+                if (s_items.Count > 0)
+                {
+                    // Key turned off mid-session (or no longer a dedi): finish what is queued now, then stay idle.
+                    bool on = ConfigSpread != null && ConfigSpread.Value && IsDedi;
+                    Drain(__instance, !on);
+                }
+                if (ConfigCensus == null || !ConfigCensus.Value || !LoggerOptions.DebugEnabled || !IsDedi)
+                {
+                    if (s_queued > 100000000) ClearCensus();   // counters only feed the census; keep them from wrapping when it is off
+                    return;
+                }
+                CensusTick();
             }
-            if (ConfigCensus == null || !ConfigCensus.Value || !LoggerOptions.DebugEnabled || !IsDedi)
-            {
-                if (s_queued > 100000000) ClearCensus();   // counters only feed the census; keep them from wrapping when it is off
-                return;
-            }
-            CensusTick();
         }
 
         // ───────────── N43: hold outer ghost zones while the player's queue is full ─────────────
@@ -219,64 +232,74 @@ namespace FiresGhettoNetworkMod
         private static readonly Dictionary<ZNetPeer, float> s_holdSince = new Dictionary<ZNetPeer, float>();
         private static readonly HashSet<ZNetPeer> s_holdExpired = new HashSet<ZNetPeer>();
 
+        private static ProfilerMarker s_pm_GhostZonesPre; private static bool s_pm_GhostZonesPre_ok;
         [HarmonyPatch(typeof(ZoneSystem), "CreateGhostZones"), HarmonyPrefix]
         private static void CreateGhostZones_Prefix(Vector3 refPoint)
         {
-            s_ctxPeer = null;
-            if (ConfigZoneGate == null || !ConfigZoneGate.Value || !IsDedi) return;
-            // Vanilla calls this with the server's own reference position, then once per peer with peer.GetRefPos().
-            var peers = ZNet.instance.GetPeers();
-            if (s_holdSince.Count > peers.Count || s_holdExpired.Count > peers.Count) { s_holdSince.Clear(); s_holdExpired.Clear(); }   // a peer left
-            for (int i = 0; i < peers.Count; i++)
+            using (FgnPm.Auto(ref s_pm_GhostZonesPre, ref s_pm_GhostZonesPre_ok, "FGN ServerSweep.CreateGhostZones_Prefix"))
             {
-                var p = peers[i];
-                if (p != null && p.m_socket != null && p.GetRefPos() == refPoint) { s_ctxPeer = p; return; }
+                s_ctxPeer = null;
+                if (ConfigZoneGate == null || !ConfigZoneGate.Value || !IsDedi) return;
+                // Vanilla calls this with the server's own reference position, then once per peer with peer.GetRefPos().
+                var peers = ZNet.instance.GetPeers();
+                if (s_holdSince.Count > peers.Count || s_holdExpired.Count > peers.Count) { s_holdSince.Clear(); s_holdExpired.Clear(); }   // a peer left
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    var p = peers[i];
+                    if (p != null && p.m_socket != null && p.GetRefPos() == refPoint) { s_ctxPeer = p; return; }
+                }
             }
         }
 
+        private static ProfilerMarker s_pm_GhostZonesFin; private static bool s_pm_GhostZonesFin_ok;
         [HarmonyPatch(typeof(ZoneSystem), "CreateGhostZones"), HarmonyFinalizer]
-        private static void CreateGhostZones_Finalizer() => s_ctxPeer = null;
+        private static void CreateGhostZones_Finalizer() { using (FgnPm.Auto(ref s_pm_GhostZonesFin, ref s_pm_GhostZonesFin_ok, "FGN ServerSweep.CreateGhostZones_Finalizer")) { s_ctxPeer = null; } }
+
+private static ProfilerMarker s_pm_SpawnZonePre; private static bool s_pm_SpawnZonePre_ok;
 
         [HarmonyPatch(typeof(ZoneSystem), "SpawnZone"), HarmonyPrefix, HarmonyPriority(Priority.Low)]
         private static bool SpawnZone_Prefix(Vector2s zoneID, ZoneSystem.SpawnMode mode, ref GameObject root, ref bool __result)
         {
-            var peer = s_ctxPeer;
-            if (peer == null || mode != ZoneSystem.SpawnMode.Ghost) return true;   // only inside CreateGhostZones for a player
-            if (ConfigZoneGate == null || !ConfigZoneGate.Value) return true;
-
-            // Never a zone any player stands in or is entering: near radius + 1 ring around every connected player.
-            int guard = SimDistance.Near() + 1;
-            var peers = ZNet.instance.GetPeers();
-            for (int i = 0; i < peers.Count; i++)
+            using (FgnPm.Auto(ref s_pm_SpawnZonePre, ref s_pm_SpawnZonePre_ok, "FGN ServerSweep.SpawnZone_Prefix"))
             {
-                var p = peers[i];
-                if (p != null && SimDistance.ZoneInRadius(FgnRing.Sector(p.GetRefPos()), zoneID, guard)) return true;
-            }
+                var peer = s_ctxPeer;
+                if (peer == null || mode != ZoneSystem.SpawnMode.Ghost) return true;   // only inside CreateGhostZones for a player
+                if (ConfigZoneGate == null || !ConfigZoneGate.Value) return true;
 
-            int queue;
-            try { queue = peer.m_socket.GetSendQueueSize(); }
-            catch { return true; }
-            int limit = LinkController.TryRoomLimit(peer, out int window) ? window : VanillaQueueGateBytes;
-            float now = Time.realtimeSinceStartup;
-            if (queue <= limit)
-            {
-                s_holdSince.Remove(peer);
-                s_holdExpired.Remove(peer);
-                return true;
-            }
-            if (s_holdExpired.Contains(peer)) return true;   // held MaxHoldSeconds already: vanilla until the queue drains once
-            if (!s_holdSince.TryGetValue(peer, out float since)) { since = now; s_holdSince[peer] = now; }
-            float held = now - since;
-            if (held >= MaxHoldSeconds) { s_holdExpired.Add(peer); s_holdTimeouts++; return true; }
+                // Never a zone any player stands in or is entering: near radius + 1 ring around every connected player.
+                int guard = SimDistance.Near() + 1;
+                var peers = ZNet.instance.GetPeers();
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    var p = peers[i];
+                    if (p != null && SimDistance.ZoneInRadius(FgnRing.Sector(p.GetRefPos()), zoneID, guard)) return true;
+                }
 
-            s_holds++;
-            if (held > s_maxHold) s_maxHold = held;
-            if (queue > s_holdQueueMax) s_holdQueueMax = queue;
-            s_holdQueueLast = queue;
-            s_holdLimitLast = limit;
-            root = null;
-            __result = false;   // vanilla's own "terrain not ready" answer: CreateGhostZones goes on to the next zone
-            return false;
+                int queue;
+                try { queue = peer.m_socket.GetSendQueueSize(); }
+                catch { return true; }
+                int limit = LinkController.TryRoomLimit(peer, out int window) ? window : VanillaQueueGateBytes;
+                float now = Time.realtimeSinceStartup;
+                if (queue <= limit)
+                {
+                    s_holdSince.Remove(peer);
+                    s_holdExpired.Remove(peer);
+                    return true;
+                }
+                if (s_holdExpired.Contains(peer)) return true;   // held MaxHoldSeconds already: vanilla until the queue drains once
+                if (!s_holdSince.TryGetValue(peer, out float since)) { since = now; s_holdSince[peer] = now; }
+                float held = now - since;
+                if (held >= MaxHoldSeconds) { s_holdExpired.Add(peer); s_holdTimeouts++; return true; }
+
+                s_holds++;
+                if (held > s_maxHold) s_maxHold = held;
+                if (queue > s_holdQueueMax) s_holdQueueMax = queue;
+                s_holdQueueLast = queue;
+                s_holdLimitLast = limit;
+                root = null;
+                __result = false;   // vanilla's own "terrain not ready" answer: CreateGhostZones goes on to the next zone
+                return false;
+            }
         }
 
         // ───────────── census ─────────────

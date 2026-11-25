@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -108,81 +109,85 @@ namespace FiresGhettoNetworkMod
         internal static readonly List<ZDO> _cdoNearFiltered = new List<ZDO>(ZdoScratchCapacity);
         internal static readonly List<ZDO> _cdoDistantFiltered = new List<ZDO>(ZdoScratchCapacity);
 
+        private static ProfilerMarker s_pm_CreateDestroy; private static bool s_pm_CreateDestroy_ok;
         [HarmonyPatch(typeof(ZNetScene), "CreateDestroyObjects")]
         [HarmonyPrefix]
         public static bool CreateDestroyObjects_Prefix(ZNetScene __instance)
         {
-            // 1.5.75: kept companion areas count as sources too, so a world with no player online still builds them
-            if (!ZNet.instance || !ZNet.instance.IsDedicated() || (ZNet.instance.GetConnectedPeers().Count == 0 && CompanionKeepAlive.Points.Count == 0))
+            using (FgnPm.Auto(ref s_pm_CreateDestroy, ref s_pm_CreateDestroy_ok, "FGN ServerAuthorityPatches.CreateDestroyObjects_Prefix"))
             {
-                ServerStatusDiagnostics.s_createDestroy_bail_noPeers++;
-                return true;
-            }
+                // 1.5.75: kept companion areas count as sources too, so a world with no player online still builds them
+                if (!ZNet.instance || !ZNet.instance.IsDedicated() || (ZNet.instance.GetConnectedPeers().Count == 0 && CompanionKeepAlive.Points.Count == 0))
+                {
+                    ServerStatusDiagnostics.s_createDestroy_bail_noPeers++;
+                    return true;
+                }
 
-            // Filtering and removal cost several ms a frame in a dense city, so the pass
-            // runs at 'Server Object Pass Hz' (default 10) instead of every frame. Each pass that does run collects FRESH lists, so
-            // RemoveObjects never sees a stale one (a stale list would destroy objects the server just spawned); in between, nothing
-            // is created or removed and vanilla's pass is skipped too.
-            int passHz = FiresGhettoNetworkMod.ConfigServerPassHz?.Value ?? 0;
-            if (passHz > 0)
-            {
-                float now = Time.realtimeSinceStartup;
-                if (now < _cdoNextPass) return false;
-                _cdoNextPass = now + 1f / passHz;
-            }
+                // Filtering and removal cost several ms a frame in a dense city, so the pass
+                // runs at 'Server Object Pass Hz' (default 10) instead of every frame. Each pass that does run collects FRESH lists, so
+                // RemoveObjects never sees a stale one (a stale list would destroy objects the server just spawned); in between, nothing
+                // is created or removed and vanilla's pass is skipped too.
+                int passHz = FiresGhettoNetworkMod.ConfigServerPassHz?.Value ?? 0;
+                if (passHz > 0)
+                {
+                    float now = Time.realtimeSinceStartup;
+                    if (now < _cdoNextPass) return false;
+                    _cdoNextPass = now + 1f / passHz;
+                }
 
-            SssTestAreas.RemindIfActive();
-            // 1.6.57: the event-driven server pass (ServerStream); false = it threw this session, the full pass below runs
-            if (ServerStream.Enabled && ServerStream.Pass(__instance)) return false;
-            try
-            {
-                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                CollectZdosFromAllPeerActiveAreas(SimDistance.Widened(ExtendedZoneRadius()));
-                long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                bool quiet = SssQuietPass.WasQuiet(_cdoZones);   // read before this pass changes anything
-                ServerStaticPieces.BeginPass(_cdoNearScratch, CompanionKeepAlive.Points, SssTestAreas.Points);   // 1.6.56: the simulated areas for this pass
-                long tQuiet = System.Diagnostics.Stopwatch.GetTimestamp();
-                FilterAndDedupeZdos(_cdoNearScratch, _cdoNearFiltered, requireLoadedZone: true);
-                long tNear = System.Diagnostics.Stopwatch.GetTimestamp();
-                FilterAndDedupeZdos(_cdoDistantScratch, _cdoDistantFiltered, requireLoadedZone: false);
-                long tDistant = System.Diagnostics.Stopwatch.GetTimestamp();
-                RecordCreateDestroyObjectsDiagnostics();
-                long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-                // The "filter" figure split into its parts (Debug line only; timing, no behaviour change)
-                ServerFrameSplit.FilterParts(tQuiet - t1, tNear - tQuiet, tDistant - tNear, t2 - tDistant);
-
-                int instancesBefore = __instance.m_instances.Count;
-                __instance.CreateObjects(_cdoNearFiltered, _cdoDistantFiltered);
-                int instancesCreated = __instance.m_instances.Count;
-                long t3 = System.Diagnostics.Stopwatch.GetTimestamp();
-
-                // REACTIVE orphan prune. A null-view/ZDO NRE in RemoveObjects only
-                // appears when another mod mismanages ZNetScene state (e.g. a permission
-                // mod blocking WearNTear.RPC_Remove on the dedi), so rather than scan
-                // m_instances every frame, let RemoveObjects run and only scan-and-prune
-                // when it actually hits one, then retry. On a healthy server (the normal
-                // case) this is zero per-frame prune cost; the full scan happens only the
-                // moment an orphan really exists.
+                SssTestAreas.RemindIfActive();
+                // 1.6.57: the event-driven server pass (ServerStream); false = it threw this session, the full pass below runs
+                if (ServerStream.Enabled && ServerStream.Pass(__instance)) return false;
                 try
                 {
-                    __instance.RemoveObjects(_cdoNearFiltered, _cdoDistantFiltered);
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    CollectZdosFromAllPeerActiveAreas(SimDistance.Widened(ExtendedZoneRadius()));
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    bool quiet = SssQuietPass.WasQuiet(_cdoZones);   // read before this pass changes anything
+                    ServerStaticPieces.BeginPass(_cdoNearScratch, CompanionKeepAlive.Points, SssTestAreas.Points);   // 1.6.56: the simulated areas for this pass
+                    long tQuiet = System.Diagnostics.Stopwatch.GetTimestamp();
+                    FilterAndDedupeZdos(_cdoNearScratch, _cdoNearFiltered, requireLoadedZone: true);
+                    long tNear = System.Diagnostics.Stopwatch.GetTimestamp();
+                    FilterAndDedupeZdos(_cdoDistantScratch, _cdoDistantFiltered, requireLoadedZone: false);
+                    long tDistant = System.Diagnostics.Stopwatch.GetTimestamp();
+                    RecordCreateDestroyObjectsDiagnostics();
+                    long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    // The "filter" figure split into its parts (Debug line only; timing, no behaviour change)
+                    ServerFrameSplit.FilterParts(tQuiet - t1, tNear - tQuiet, tDistant - tNear, t2 - tDistant);
+
+                    int instancesBefore = __instance.m_instances.Count;
+                    __instance.CreateObjects(_cdoNearFiltered, _cdoDistantFiltered);
+                    int instancesCreated = __instance.m_instances.Count;
+                    long t3 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+                    // REACTIVE orphan prune. A null-view/ZDO NRE in RemoveObjects only
+                    // appears when another mod mismanages ZNetScene state (e.g. a permission
+                    // mod blocking WearNTear.RPC_Remove on the dedi), so rather than scan
+                    // m_instances every frame, let RemoveObjects run and only scan-and-prune
+                    // when it actually hits one, then retry. On a healthy server (the normal
+                    // case) this is zero per-frame prune cost; the full scan happens only the
+                    // moment an orphan really exists.
+                    try
+                    {
+                        __instance.RemoveObjects(_cdoNearFiltered, _cdoDistantFiltered);
+                    }
+                    catch (System.NullReferenceException) when (OrphanPruneEnabled())
+                    {
+                        PruneOrphanInstances(__instance);
+                        __instance.RemoveObjects(_cdoNearFiltered, _cdoDistantFiltered);
+                    }
+                    SssQuietPass.PassDone(quiet, instancesCreated - instancesBefore, instancesCreated - __instance.m_instances.Count);
+                    ServerFrameSplit.Frame(t1 - t0, t2 - t1, t3 - t2, System.Diagnostics.Stopwatch.GetTimestamp() - t3,
+                        _cdoNearFiltered.Count, _cdoDistantFiltered.Count);
+                    ServerStaticPieces.Report(__instance.m_instances.Count);
+                    return false;
                 }
-                catch (System.NullReferenceException) when (OrphanPruneEnabled())
+                catch (System.NullReferenceException ex)
                 {
-                    PruneOrphanInstances(__instance);
-                    __instance.RemoveObjects(_cdoNearFiltered, _cdoDistantFiltered);
+                    ServerStatusDiagnostics.s_createDestroy_bail_nre++;
+                    LoggerOptions.LogWarning($"CreateDestroyObjects encountered NRE (likely mod conflict), falling back to vanilla: {ex.Message}");
+                    return true;
                 }
-                SssQuietPass.PassDone(quiet, instancesCreated - instancesBefore, instancesCreated - __instance.m_instances.Count);
-                ServerFrameSplit.Frame(t1 - t0, t2 - t1, t3 - t2, System.Diagnostics.Stopwatch.GetTimestamp() - t3,
-                    _cdoNearFiltered.Count, _cdoDistantFiltered.Count);
-                ServerStaticPieces.Report(__instance.m_instances.Count);
-                return false;
-            }
-            catch (System.NullReferenceException ex)
-            {
-                ServerStatusDiagnostics.s_createDestroy_bail_nre++;
-                LoggerOptions.LogWarning($"CreateDestroyObjects encountered NRE (likely mod conflict), falling back to vanilla: {ex.Message}");
-                return true;
             }
         }
 

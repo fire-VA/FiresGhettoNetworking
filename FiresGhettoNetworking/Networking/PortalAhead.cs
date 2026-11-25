@@ -42,9 +42,9 @@ namespace FiresGhettoNetworkMod
 
         public static void InitConfig(ConfigFile config)
         {
-            ConfigEnabled = config.Bind("04 - Networking", "Send Portal Destination Early", false,
+            ConfigEnabled = config.Bind("04 - Networking", "Send Portal Destination Early", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("While a player stands at a connected portal, the server starts sending the floors and buildings at its other end in spare bandwidth, so arriving is faster. Needs this on the server and the player. Off until measured."));
-            ConfigOnUse = config.Bind("04 - Networking", "Send Portal Destination On Use", false,
+            ConfigOnUse = config.Bind("04 - Networking", "Send Portal Destination On Use", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("When a player steps into a connected portal, the server starts sending the floors and buildings at its other end at once, in spare bandwidth, during the loading screen. Needs this on the server and the player. Off until measured."));
         }
 
@@ -148,6 +148,7 @@ namespace FiresGhettoNetworkMod
 
         private static void Accept(ZRpc rpc, ZDOID portalId, bool fromUse)
         {
+            if (!HandshakeSafety.PeerGate.Accepted(rpc, fromUse ? "PortalAhead use" : "PortalAhead ask")) return;   // 1.6.88 N31 (counted; the IsReady test below already refused these)
             if (!(fromUse ? UseOn : On) || ZNet.instance == null || !ZNet.instance.IsServer() || ZDOMan.instance == null) return;
             var peer = ZNet.instance.GetPeer(rpc);   // the connection itself: a client can only ask for itself
             if (peer == null || !peer.IsReady()) return;

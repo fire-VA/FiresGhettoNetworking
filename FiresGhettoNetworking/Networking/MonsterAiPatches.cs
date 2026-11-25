@@ -2,6 +2,7 @@ using HarmonyLib;
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -82,11 +83,15 @@ namespace FiresGhettoNetworkMod
 
         private static readonly HashSet<string> s_disabledLogged = new HashSet<string>();
 
+        private static ProfilerMarker s_pm_MonoFixedRollup; private static bool s_pm_MonoFixedRollup_ok;
         [HarmonyPatch(typeof(MonoUpdaters), "FixedUpdate")]
         [HarmonyPostfix]
         public static void MonoUpdaters_FixedUpdate_RollupDriver_Postfix()
         {
-            ServerStatusDiagnostics.TryEmit();
+            using (FgnPm.Auto(ref s_pm_MonoFixedRollup, ref s_pm_MonoFixedRollup_ok, "FGN MonsterAIPatches.MonoUpdaters_FixedUpdate_RollupDriver_Postfix"))
+            {
+                ServerStatusDiagnostics.TryEmit();
+            }
         }
 
         [HarmonyPatch(typeof(MonsterAI), "UpdateAI")]
@@ -270,42 +275,46 @@ namespace FiresGhettoNetworkMod
         // guarantees the "raid ran for days and never ended" failure mode can never recur.
         private const float MaxEventWallClockSec = 3600f;
 
+        private static ProfilerMarker s_pm_ResFixedPre; private static bool s_pm_ResFixedPre_ok;
         [HarmonyPatch(typeof(RandEventSystem), "FixedUpdate")]
         [HarmonyPrefix]
         static void RandEventSystem_FixedUpdate_Prefix(RandEventSystem __instance)
         {
-            if (!ServerClientUtils.ZNetIsDedicated()) return;
-            if (_forcedEventField.GetValue(__instance) is RandomEvent) return;
-
-            RandomEvent randomEvent = _randomEventField.GetValue(__instance) as RandomEvent;
-            if (randomEvent == null) return;
-
-            // A dedicated server has no local player to occupy the event origin, so vanilla's
-            // pause-if-no-player-in-area logic freezes m_time the instant every player leaves
-            // m_eventRange of the spawn point — and the event can then never reach m_duration to
-            // end. Because FGN drives event spawns from live player proximity (UpdateSpawning_Prefix
-            // / RunEventSpawners), not from the origin, a fled raid keeps spawning around the
-            // players forever while its end-timer sits frozen. Forcing the running event to not
-            // pause makes m_time advance on wall-clock so vanilla's own end path
-            // (m_time > m_duration in RandEventSystem.FixedUpdate) fires normally.
-            randomEvent.m_pauseIfNoPlayerInArea = false;
-
-            // Absolute failsafe for events authored with no finite duration (m_duration <= 0) or a
-            // pathologically large one: once the wall-clock run exceeds the ceiling, force-end via
-            // the vanilla teardown so a stuck raid can never persist (nor survive across restarts,
-            // since m_randomEvent is saved). Logged so the drop is visible, never silent.
-            if (randomEvent.m_time > MaxEventWallClockSec)
+            using (FgnPm.Auto(ref s_pm_ResFixedPre, ref s_pm_ResFixedPre_ok, "FGN MonsterAIPatches.RandEventSystem_FixedUpdate_Prefix"))
             {
-                LoggerOptions.LogWarning(
-                    $"[EventDiag] Random event '{randomEvent.m_name}' exceeded {MaxEventWallClockSec:F0}s wall-clock " +
-                    $"(m_time={randomEvent.m_time:F0}, m_duration={randomEvent.m_duration:F0}) — force-ending as a stuck-raid failsafe.");
-                __instance.ResetRandomEvent();
-                return;
-            }
+                if (!ServerClientUtils.ZNetIsDedicated()) return;
+                if (_forcedEventField.GetValue(__instance) is RandomEvent) return;
 
-            bool anyPlayerInEventArea = s_isAnyInArea(__instance, randomEvent);
-            if (anyPlayerInEventArea)
-                _activeEventField.SetValue(__instance, randomEvent);
+                RandomEvent randomEvent = _randomEventField.GetValue(__instance) as RandomEvent;
+                if (randomEvent == null) return;
+
+                // A dedicated server has no local player to occupy the event origin, so vanilla's
+                // pause-if-no-player-in-area logic freezes m_time the instant every player leaves
+                // m_eventRange of the spawn point — and the event can then never reach m_duration to
+                // end. Because FGN drives event spawns from live player proximity (UpdateSpawning_Prefix
+                // / RunEventSpawners), not from the origin, a fled raid keeps spawning around the
+                // players forever while its end-timer sits frozen. Forcing the running event to not
+                // pause makes m_time advance on wall-clock so vanilla's own end path
+                // (m_time > m_duration in RandEventSystem.FixedUpdate) fires normally.
+                randomEvent.m_pauseIfNoPlayerInArea = false;
+
+                // Absolute failsafe for events authored with no finite duration (m_duration <= 0) or a
+                // pathologically large one: once the wall-clock run exceeds the ceiling, force-end via
+                // the vanilla teardown so a stuck raid can never persist (nor survive across restarts,
+                // since m_randomEvent is saved). Logged so the drop is visible, never silent.
+                if (randomEvent.m_time > MaxEventWallClockSec)
+                {
+                    LoggerOptions.LogWarning(
+                        $"[EventDiag] Random event '{randomEvent.m_name}' exceeded {MaxEventWallClockSec:F0}s wall-clock " +
+                        $"(m_time={randomEvent.m_time:F0}, m_duration={randomEvent.m_duration:F0}) — force-ending as a stuck-raid failsafe.");
+                    __instance.ResetRandomEvent();
+                    return;
+                }
+
+                bool anyPlayerInEventArea = s_isAnyInArea(__instance, randomEvent);
+                if (anyPlayerInEventArea)
+                    _activeEventField.SetValue(__instance, randomEvent);
+            }
         }
 
         [HarmonyPatch(typeof(RandEventSystem), "SetActiveEvent")]
@@ -320,22 +329,26 @@ namespace FiresGhettoNetworkMod
             return randomEvent == null;
         }
 
+        private static ProfilerMarker s_pm_ResFixedPost; private static bool s_pm_ResFixedPost_ok;
         [HarmonyPatch(typeof(RandEventSystem), "FixedUpdate")]
         [HarmonyPostfix]
         static void RandEventSystem_FixedUpdate_Postfix(RandEventSystem __instance)
         {
-            if (!ServerClientUtils.ZNetIsDedicated()) return;
-            if (_forcedEventField.GetValue(__instance) is RandomEvent) return;
-
-            RandomEvent randomEvent = _randomEventField.GetValue(__instance) as RandomEvent;
-
-            if (randomEvent != null)
+            using (FgnPm.Auto(ref s_pm_ResFixedPost, ref s_pm_ResFixedPost_ok, "FGN MonsterAIPatches.RandEventSystem_FixedUpdate_Postfix"))
             {
-                bool anyInArea = s_isAnyInArea(__instance, randomEvent);
-                s_setActive(__instance, anyInArea ? randomEvent : null, false);
-                return;
+                if (!ServerClientUtils.ZNetIsDedicated()) return;
+                if (_forcedEventField.GetValue(__instance) is RandomEvent) return;
+
+                RandomEvent randomEvent = _randomEventField.GetValue(__instance) as RandomEvent;
+
+                if (randomEvent != null)
+                {
+                    bool anyInArea = s_isAnyInArea(__instance, randomEvent);
+                    s_setActive(__instance, anyInArea ? randomEvent : null, false);
+                    return;
+                }
+                s_setActive(__instance, null, false);
             }
-            s_setActive(__instance, null, false);
         }
     }
 }

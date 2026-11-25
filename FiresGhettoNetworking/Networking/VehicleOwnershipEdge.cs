@@ -108,7 +108,9 @@ namespace FiresGhettoNetworkMod
             var zdoMan = ZDOMan.instance;
             if (zdoMan == null) return false;
             Vector2s zone = FgnRing.Sector(point);
-            var objects = zdoMan.m_objectsBySector[(int)ZoneSystem.SectorToIndex(zone).Sector];
+            uint idx = ZoneSystem.SectorToIndex(zone).Sector;
+            if (zdoMan.m_objectsBySector == null || idx >= (uint)zdoMan.m_objectsBySector.Length) return false;
+            var objects = zdoMan.m_objectsBySector[idx];
             if (objects == null) return false;
             for (int i = 0; i < objects.Count; i++)
                 if (objects[i].GetPrefab() == TerrainCompilerPrefab) return true;

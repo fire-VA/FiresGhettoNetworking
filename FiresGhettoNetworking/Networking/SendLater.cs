@@ -47,7 +47,7 @@ namespace FiresGhettoNetworkMod
 
         public static void InitConfig(ConfigFile config)
         {
-            ConfigEnabled = config.Bind("04 - Networking", "Send Far Idle Changes Later", false,
+            ConfigEnabled = config.Bind("04 - Networking", "Send Far Idle Changes Later", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("Server: changes to far, still objects (buildings, chests, doors, fires, terrain edits; never creatures, players, projectiles or anything moving) "
                     + "are sent to a player at most a fraction of a second later, so several changes go as one. The server itself always has the new value. Off until measured. Read at start."));
             ConfigMaxDelayMs = config.Bind("04 - Networking", "Send Later Max Delay Ms", 400,
@@ -243,6 +243,9 @@ namespace FiresGhettoNetworkMod
             s_holdsStarted = s_heldObservations = s_released = s_releasedNear = s_sendsAvoided = s_tableFull = 0;
             s_worstDelay = s_delaySum = 0f;
         }
+
+        /// <summary>1.6.98: the key was flipped live; a hold table from before the flip never carries over (the next list starts clean).</summary>
+        internal static void ClearLive() => ClearAll();
 
         private static void ClearAll()
         {

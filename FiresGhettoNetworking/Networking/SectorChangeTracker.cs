@@ -18,7 +18,10 @@ namespace FiresGhettoNetworkMod
         public static ConfigEntry<bool> ConfigEnabled;
         public static ConfigEntry<bool> ConfigJournalEnabled;
 
-        private const int SectorCount = 512 * 512;
+        // 1.6.109 ([fgn], Pacifist 11-21): sized from the game's own sector grid (ZDOMan.m_objectsBySector.Length), not
+        // vanilla's 512 x 512. Expand World Size widens that grid, and a sector past 262,143 threw IndexOutOfRange here on
+        // every send. A sector outside these arrays is never tracked and always takes vanilla's path.
+        private const int VanillaSectorCount = 512 * 512;
         public static ConfigEntry<float> ConfigFullRescanSeconds;
         private const int MaxSectorStates = 4096;
         // What a player is still owed in one sector is a subset of that sector's contents, so walking it is never more
@@ -83,8 +86,9 @@ namespace FiresGhettoNetworkMod
             }
         }
 
-        private static readonly int[] s_changedFrame = new int[SectorCount];
-        private static readonly SectorJournal[] s_journals = new SectorJournal[SectorCount];
+        private static int[] s_changedFrame = new int[VanillaSectorCount];
+        private static SectorJournal[] s_journals = new SectorJournal[VanillaSectorCount];
+        private static bool s_loggedGrid;
         private static readonly List<uint> s_journalSectors = new List<uint>();
         private static readonly Dictionary<ZDOMan.ZDOPeer, PeerScans> s_scans = new Dictionary<ZDOMan.ZDOPeer, PeerScans>();
         private static readonly AccessTools.FieldRef<ZDOMan, List<ZDO>[]> s_objectsBySector
@@ -144,12 +148,44 @@ namespace FiresGhettoNetworkMod
         private static void ResetTracking()
         {
             s_scans.Clear();
-            Array.Clear(s_changedFrame, 0, SectorCount);
-            for (int i = 0; i < s_journalSectors.Count; i++) s_journals[s_journalSectors[i]] = null;
+            for (int i = 0; i < s_journalSectors.Count; i++)
+            {
+                uint sector = s_journalSectors[i];
+                if (sector < (uint)s_journals.Length) s_journals[sector] = null;
+            }
             s_journalSectors.Clear();
+            if (!MatchGameGrid()) Array.Clear(s_changedFrame, 0, s_changedFrame.Length);
             s_lastMarked = null;
             s_frame = 1;
         }
+
+        /// <summary>
+        /// Makes the tracking arrays exactly as long as the game's sector array, which is what every sector index this
+        /// class receives is an index into. True when the arrays were replaced (fresh, so already clear).
+        /// </summary>
+        private static bool MatchGameGrid()
+        {
+            var zdoMan = ZDOMan.instance;
+            if (zdoMan == null) return false;
+            List<ZDO>[] grid;
+            try { grid = s_objectsBySector(zdoMan); }
+            catch { return false; }
+            if (grid == null || grid.Length == s_changedFrame.Length) return false;
+            s_changedFrame = new int[grid.Length];
+            s_journals = new SectorJournal[grid.Length];
+            s_journalSectors.Clear();
+            // Every stamp just went away, so no player's "walked at" can be trusted against them: the next scan walks
+            // every sector the long way.
+            s_scans.Clear();
+            if (!s_loggedGrid)
+            {
+                s_loggedGrid = true;
+                LoggerOptions.LogInfo($"[SectorChangeTracker] world sector grid is {grid.Length} sectors (vanilla {VanillaSectorCount}); tracking sized to match.");
+            }
+            return true;
+        }
+
+        private static bool Tracked(uint sector) => sector < (uint)s_changedFrame.Length && sector < (uint)s_journals.Length;
 
         internal static void NextFrame() => s_frame++;
 
@@ -259,6 +295,12 @@ namespace FiresGhettoNetworkMod
         private static bool ScanSector(ZDOMan zdoMan, Vector2s sector, List<ZDO> objects, HashSet<ZoneSystem.SectorIndex> visited, bool distant)
         {
             var index = ZoneSystem.SectorToIndex(sector);
+            // A sector this tracker cannot index (or the game's own array cannot) goes to vanilla untouched, before visited
+            // is marked, so vanilla's own visit check still sees it.
+            var grid = s_objectsBySector(zdoMan);
+            if (grid == null || index.Sector >= (uint)grid.Length) return true;
+            if (grid.Length != s_changedFrame.Length) MatchGameGrid();
+            if (!Tracked(index.Sector)) return true;
             if (!visited.Add(index)) return false;
 
             int key = (int)index.Sector * 2 + (distant ? 1 : 0);
@@ -298,7 +340,7 @@ namespace FiresGhettoNetworkMod
             }
             state.Pending.Clear();
 
-            var sectorObjects = s_objectsBySector(zdoMan)[index.Sector];
+            var sectorObjects = grid[index.Sector];
             int walked = sectorObjects?.Count ?? 0;
             if (sectorObjects != null)
             {
@@ -343,6 +385,7 @@ namespace FiresGhettoNetworkMod
         /// </summary>
         private static bool WalkShortList(uint sector, ZDOMan.ZDOPeer peer, List<ZDO> objects, bool distant, SectorState state, int key)
         {
+            if (!Tracked(sector)) return false;
             var journal = s_journals[sector];
             bool journalNeeded = s_changedFrame[sector] >= state.WalkedAt;
             if (journalNeeded && (journal == null || state.WalkedAt < journal.CoverageFrom))
@@ -442,7 +485,7 @@ namespace FiresGhettoNetworkMod
 
         private static void Mark(uint sector, ZDO zdo)
         {
-            if (sector >= SectorCount) return;
+            if (!Tracked(sector)) return;
             s_changedFrame[sector] = s_frame;
             if (zdo == null) return;
 
@@ -475,6 +518,7 @@ namespace FiresGhettoNetworkMod
             for (int i = 0; i < s_journalSectors.Count; i++)
             {
                 uint sector = s_journalSectors[i];
+                if (!Tracked(sector)) continue;
                 var journal = s_journals[sector];
                 if (journal != null && journal.LastMarkFrame >= cutoff)
                 {

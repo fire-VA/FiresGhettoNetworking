@@ -119,6 +119,17 @@ namespace FiresGhettoNetworkMod
         internal static ConfigEntry<bool> ConfigAfterArrival;
         private static ArrivalWait s_wait;
 
+        /// <summary>1.6.98: "Self Cost Census" flipped live. On with a world loaded: install as at world load (after arrival if that key
+        /// says so). Off: the timers stay attached and Pre returns at once on the key (as before this change).</summary>
+        internal static void ApplyLive(bool on)
+        {
+            if (!on) { LoggerOptions.LogLive("Self Cost Census", false, s_installed ? "timers stay attached and idle" : "nothing was installed"); return; }
+            if (s_installed) { LoggerOptions.LogLive("Self Cost Census", true, "timers already installed, reporting again"); return; }
+            if (ZNetScene.instance == null) { LoggerOptions.LogLive("Self Cost Census", true, "timers install at the next world load"); return; }
+            StartInstall(FiresGhettoNetworkMod.Harmony);
+            LoggerOptions.LogLive("Self Cost Census", true, s_installed ? "timers installed now" : "timers install once the player has arrived");
+        }
+
         private static void StartInstall(Harmony mine)
         {
             if (s_installed || ConfigEnabled == null || !ConfigEnabled.Value) return;

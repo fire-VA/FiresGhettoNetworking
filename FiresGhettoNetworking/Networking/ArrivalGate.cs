@@ -33,7 +33,8 @@ namespace FiresGhettoNetworkMod
     /// Census (Debug; one line per teleport and a 10 s summary while trips happened): wait from the move to vanilla's pass and to ours,
     /// ms held by us, ZDOs and created objects in the 3 x 3 at release, cap hits, and for portals how many of the release-time ZDOs were
     /// already on the client when the player was moved (pre-streamed, e.g. by "Send Portal Destination On Use").
-    /// With both keys off the patches are not attached at all (checked at start; a restart is needed to attach them).
+    /// Up to 1.6.97, with both keys off the patches were not attached at all (checked at start; a restart was needed to attach them).
+    /// 1.6.98: always attached; with both keys off and no trip open every hook returns at once (vanilla), so the keys work live.
     /// </summary>
     [HarmonyPatch]
     public static class ArrivalGate
@@ -44,7 +45,7 @@ namespace FiresGhettoNetworkMod
 
         public static void InitConfig(ConfigFile config)
         {
-            ConfigEnabled = config.Bind("04 - Networking", "Refuse Empty Teleport Arrival", false,
+            ConfigEnabled = config.Bind("04 - Networking", "Refuse Empty Teleport Arrival", /* 1.6.91: OFF until a gate passes (Fire 11-11: no "on to test"; was on to test) */ false,
                 Cfg.Adv("A teleport or portal trip only ends when the objects around the destination have arrived from the server and been built, not just the ground. The loading screen can stay up longer (never past vanilla's 15 s fallback), never shorter. Off until measured; restart to attach."));
             ConfigCensus = config.Bind("04 - Networking", "Teleport Arrival Census", false,
                 Cfg.Adv("Debug log: how long each teleport waited for vanilla's check and for the full-destination check, and how much was there on arrival. Measuring aid; restart to attach."));
@@ -107,6 +108,7 @@ namespace FiresGhettoNetworkMod
         private static void UpdateTeleportPostfix(Player __instance)
         {
             s_scope = false;
+            if (!s_inTrip && !GateOn && !CensusOn) return;   // 1.6.98: always attached now; both keys off and no trip open = vanilla, nothing to do
             if (__instance == null || __instance != Player.m_localPlayer) return;
             if (s_inTrip && !f_teleporting(__instance)) End();
             float now = Time.unscaledTime;

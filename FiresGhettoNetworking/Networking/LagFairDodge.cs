@@ -28,7 +28,15 @@ namespace FiresGhettoNetworkMod
         private const float FullStaggerMultiplier = 100f;
 
         private static bool s_serverOn;
+        private static bool s_parryOn;   // 1.6.88 N10: bit RuleLagFairParry of the same rules packet; off until this server says so
         private static bool s_asked;
+
+        // 1.6.88 N10 ([generator]): Lag-Fair Parry rides on this server rule (bit 2) and on this ping cache, so there is one rules packet and one GetNetStats poll.
+        private const int RuleLagFairParry = 2;
+        /// <summary>True when this session's server has Lag-Fair Parry on (a host: its own key). False until the server's rules packet arrives.</summary>
+        internal static bool ParryOn => s_parryOn;
+        /// <summary>The one-way-ish ping cache this class keeps (seconds), refreshed once a second while either rule is on.</summary>
+        internal static float PingSeconds => s_pingSeconds;
         private static float s_lastInvincible = float.MinValue;
         private static float s_pingSeconds = DefaultPingSeconds;
         private static float s_pingReadAt = float.MinValue;
@@ -44,6 +52,7 @@ namespace FiresGhettoNetworkMod
         public static void RegisterRpcs()
         {
             s_serverOn = false;
+            s_parryOn = false;
             s_asked = false;
             s_forgiven = 0;
             s_lastInvincible = float.MinValue;
@@ -56,7 +65,31 @@ namespace FiresGhettoNetworkMod
         {
             if (ZNet.instance == null || !ZNet.instance.IsServer() || ZRoutedRpc.instance == null) return;
             int rules = ConfigEnabled != null && ConfigEnabled.Value ? RuleLagFairDodge : 0;
+            if (LagFairParry.ConfigEnabled != null && LagFairParry.ConfigEnabled.Value) rules |= RuleLagFairParry;   // 1.6.88 N10: older clients ignore the bit
             ZRoutedRpc.instance.InvokeRoutedRPC(sender, RulesRpc, rules);
+        }
+
+        /// <summary>
+        /// 1.6.98: "PvP Lag-Fair Dodge" or "Lag-Fair Parry" flipped live. A dedicated server sends its rules again to everybody on the same
+        /// RPC that answers RulesRequest; RPC_Rules on a client takes it any time, only from its server peer. A listen host reads its own
+        /// keys every frame in Sample, so nothing is sent there.
+        /// </summary>
+        internal static void BroadcastRulesLive(string key, bool on)
+        {
+            if (ZNet.instance == null || ZRoutedRpc.instance == null || !ZNet.instance.IsServer())
+            {
+                LoggerOptions.LogLive(key, on, ZNet.instance != null && !ZNet.instance.IsServer() ? "nothing here: the server's setting is the rule" : "the rules go to players when they join");
+                return;
+            }
+            if (!ZNet.instance.IsDedicated())
+            {
+                LoggerOptions.LogLive(key, on, "this host's own rule, read every frame");
+                return;
+            }
+            int rules = ConfigEnabled != null && ConfigEnabled.Value ? RuleLagFairDodge : 0;   // same rule bits as RPC_RulesRequest
+            if (LagFairParry.ConfigEnabled != null && LagFairParry.ConfigEnabled.Value) rules |= RuleLagFairParry;
+            ZRoutedRpc.instance.InvokeRoutedRPC(ZRoutedRpc.Everybody, RulesRpc, rules);
+            LoggerOptions.LogLive(key, on, $"rules {rules} sent to every connected player");
         }
 
         private static void RPC_Rules(long sender, int rules)
@@ -68,6 +101,9 @@ namespace FiresGhettoNetworkMod
             if (on) LoggerOptions.LogDebug("[LagFairDodge] this server has PvP Lag-Fair Dodge on: a player's hit that arrives within 2 × ping + 100 ms "
                 + "(at most 200 ms) of your dodge ending counts as dodged.");
             s_serverOn = on;
+            bool parry = (rules & RuleLagFairParry) != 0;
+            if (parry) LoggerOptions.LogDebug("[LagFairParry] this server has Lag-Fair Parry on: a hit from a monster or player run by another game counts your block as raised up to 2 × ping (at most 150 ms) earlier for the perfect-block test.");
+            s_parryOn = parry;
         }
 
         /// <summary>Every frame for the local player: when it was last dodge-invincible, the ping, and (once per session) asking the
@@ -83,6 +119,7 @@ namespace FiresGhettoNetworkMod
                 // A listen-server host is the server: there is nobody to ask, its own setting is the rule (read live).
                 if (ZNet.instance.IsDedicated()) return;
                 s_serverOn = ConfigEnabled != null && ConfigEnabled.Value;
+                s_parryOn = LagFairParry.ConfigEnabled != null && LagFairParry.ConfigEnabled.Value;   // 1.6.88 N10: a host's own key
             }
             else if (!s_asked && ZNet.instance.GetServerPeer() != null)
             {
@@ -90,7 +127,7 @@ namespace FiresGhettoNetworkMod
                 ZRoutedRpc.instance.InvokeRoutedRPC(RulesRequestRpc);
             }
             // On a host this is the average ping of its connected players (vanilla GetNetStats on a server).
-            if (s_serverOn && now - s_pingReadAt >= PingRefreshSeconds)
+            if ((s_serverOn || s_parryOn) && now - s_pingReadAt >= PingRefreshSeconds)
             {
                 s_pingReadAt = now;
                 ZNet.instance.GetNetStats(out _, out _, out int ping, out _, out _);

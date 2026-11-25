@@ -398,6 +398,7 @@ namespace FiresGhettoNetworkMod.AutoTune
 
         private static void OnRpcBwReq(ZRpc rpc, int seq, int requestedBytes)
         {
+            if (!HandshakeSafety.PeerGate.Accepted(rpc, "AutoTune bandwidth request")) return;   // 1.6.88 N31: the reply size is the asker's choice: joined players only
             float now = Time.realtimeSinceStartup;
             if (rpc == null || (s_nextBwReply.TryGetValue(rpc, out float next) && now < next)) return;
             s_nextBwReply[rpc] = now + BwReplyIntervalSeconds;
@@ -453,6 +454,7 @@ namespace FiresGhettoNetworkMod.AutoTune
         /// </summary>
         private static void OnRpcUpReq(ZRpc rpc, int seq, ZPackage pkg)
         {
+            if (!HandshakeSafety.PeerGate.Accepted(rpc, "AutoTune uplink request")) return;   // 1.6.88 N31
             int received = 0;
             try { received = pkg?.GetArray()?.Length ?? 0; } catch { }
             try { rpc.Invoke(RpcUplinkAck, seq, received); }
@@ -1218,6 +1220,14 @@ namespace FiresGhettoNetworkMod.AutoTune
                 {
                     yield return new WaitForSeconds(1f);
                     waited += 1f;
+                    // 1.6.98: the interval, window and on/off are re-read every second, so a live change takes effect now (was read once at start).
+                    if (!(AutoTuneConfig.EnableRollingMonitor?.Value ?? true))
+                    {
+                        LoggerOptions.LogLive("Enable Rolling Monitor", false, "rolling re-probe stopped for this session");
+                        _rollingMonitorActive = false; yield break;
+                    }
+                    intervalSec = (AutoTuneConfig.RollingMonitorIntervalMinutes?.Value ?? intervalMin) * 60f;
+                    windowSize  = AutoTuneConfig.RollingMonitorWindow?.Value ?? windowSize;
                     if (_probeAborted)                                  { _rollingMonitorActive = false; yield break; }
                     if (ZNet.instance == null)                          { _rollingMonitorActive = false; yield break; }
                     if (serverPeer == null || serverPeer.m_rpc == null) { _rollingMonitorActive = false; yield break; }
@@ -1226,6 +1236,7 @@ namespace FiresGhettoNetworkMod.AutoTune
 
                 // One more check after the long sleep before kicking off the probe.
                 if (_probeAborted || ZNet.instance == null) { _rollingMonitorActive = false; yield break; }
+                if (!(AutoTuneConfig.EnableRollingMonitor?.Value ?? true)) { _rollingMonitorActive = false; yield break; }   // 1.6.98: turned off live
 
                 yield return DoLatencyProbe(serverPeer, "re-probe");
 

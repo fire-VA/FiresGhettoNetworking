@@ -138,7 +138,9 @@ namespace FiresGhettoNetworkMod.Api
             s_zoneCache.Clear(); t0 = sw.Elapsed.TotalMilliseconds; string zones = ZoneOwners(zc.x, zc.y, 2); t1 = sw.Elapsed.TotalMilliseconds;
             Check("zone owners (5x5)", Json(zones, '[', ']') && zones.Contains("\"simulatedBy\""), $"{t1 - t0:0.00} ms, {zones.Length} chars");
             string mine = ZoneOwners(zc.x, zc.y, 0); long vanilla = 0;
-            var list = ZDOMan.instance?.m_objectsBySector[ZoneSystem.SectorToIndex(zc.x, zc.y).Sector];
+            var bySector = ZDOMan.instance?.m_objectsBySector;
+            uint ownIdx = ZoneSystem.SectorToIndex(zc.x, zc.y).Sector;
+            var list = bySector != null && ownIdx < (uint)bySector.Length ? bySector[ownIdx] : null;
             if (list != null) foreach (var z in list) if (z != null && z.GetPrefab() == s_zoneCtrlHash) { vanilla = z.GetOwner(); break; }
             string expect = vanilla == 0 ? "\"simulatedBy\":null" : (ZNet.instance.IsDedicated() && vanilla == ZDOMan.GetSessionID()) ? "\"simulatedBy\":\"server\"" : "\"simulatedBy\":" + vanilla;
             Check("own zone owner = vanilla _ZoneCtrl owner", mine.Contains(expect), $"zone {zc.x},{zc.y}: {mine}");

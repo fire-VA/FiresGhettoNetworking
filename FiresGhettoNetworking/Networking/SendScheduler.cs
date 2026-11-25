@@ -101,10 +101,13 @@ namespace FiresGhettoNetworkMod
 
             double now = Time.realtimeSinceStartupAsDouble;
             double interval = 1.0 / TargetHz();
-            long budgetTicks = (long)(Mathf.Clamp(ConfigBudgetMs.Value, MinBudgetMs, MaxBudgetMs) * Stopwatch.Frequency / 1000.0);
+            // 1.6.85 (row 22): the key is a FLOOR, never a slice: the shared pool can only give sending MORE on a free frame (a late send is another player's stall)
+            float keyMs = Mathf.Clamp(ConfigBudgetMs.Value, MinBudgetMs, MaxBudgetMs);
+            long budgetTicks = (long)(Mathf.Max(keyMs, FrameHeadroom.Take("send", keyMs)) * Stopwatch.Frequency / 1000.0);
             long started = Stopwatch.GetTimestamp();
             if (s_cursor >= count) s_cursor = 0;
 
+            try {
             for (int step = 0; step < count; step++)
             {
                 int index = (s_cursor + step) % count;
@@ -144,6 +147,7 @@ namespace FiresGhettoNetworkMod
                 return;
             }
             s_cursor = (s_cursor + 1) % count;
+            } finally { FrameHeadroom.Used("send", Stopwatch.GetTimestamp() - started); }
         }
 
         private static void ResetSlots()

@@ -1,5 +1,11 @@
 # Fires Ghetto Networking
 
+## What's new in 1.6.106
+
+- Frozen creatures on servers are handed to the nearby player until the server has them loaded.
+- Most settings apply live; new optional sync cuts (all off).
+- Server ground snapping no longer lifts objects onto supports above them.
+
 **Updated for Valheim 1.0.**
 
 Smoother multiplayer for Valheim servers. Vanilla networking is built for a handful of friends and starts to strain around 8 players. This mod works on the bottlenecks in one drop-in plugin, and tunes itself so you don't have to.

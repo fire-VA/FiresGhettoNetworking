@@ -13,7 +13,8 @@ namespace FiresGhettoNetworkMod.Api
     public static class FgnApi
     {
         /// <summary>1 = settings read/override, hand-off, routed-RPC filters. 2 = live state: GetRole, GetPeerCount, IsSimulationActive, GetTraffic. 3 =ExcludeFromServerSimulation / IsExcludedFromServerSimulation.</summary>
-        public const int Version = 9;   // 9 = RegisterDistantPrefab / UnregisterDistantPrefab / RefreshDistantPrefabs / DistantPrefabCount, IsAutoTuneEnabled / IsAutoTuneSettled / AutoTuneSettled
+        public const int Version = 10;   // 10 = AddKeepAlive(id, where, pinned, exempt): an API caller's keep-alive area without the companion owner mod (1.6.108)
+        // was 9:   // 9 = RegisterDistantPrefab / UnregisterDistantPrefab / RefreshDistantPrefabs / DistantPrefabCount, IsAutoTuneEnabled / IsAutoTuneSettled / AutoTuneSettled
         // was 8:   // 8 = GetStatsRows + StatsSection*, RegisterFarIdleSkip / UnregisterFarIdleSkip, KinematicSweepEnabled (FGN looks up no other mod)
         // was 7:   // 7 = RegisterServerRemovalKeep / UnregisterServerRemovalKeep (a mod keeps its own objects through FGN's sliced server removal)
         // was 6:   // 6 = SetKeepAliveSettings (the owner mod passes the keep-alive and homestead settings)
@@ -298,6 +299,15 @@ namespace FiresGhettoNetworkMod.Api
 
         /// <summary>AddKeepAlive with <paramref name="pinned"/> = true: the area never idle-settles (a point that never moves stays kept).</summary>
         public static bool AddKeepAlive(string id, Func<Vector3?> where, bool pinned) => global::FiresGhettoNetworkMod.CompanionKeepAlive.Add(id, where, ZDOID.None, pinned);
+
+        /// <summary>
+        /// Version 10 (1.6.108, Fire 11-19: one function, no third dependency). AddKeepAlive with <paramref name="exempt"/> = true: an API caller's area
+        /// (e.g. God Complex) that needs NO owner-mod settings (works without FiresCompanions), skips the companion cap and the idle settle
+        /// (always pinned), and never takes companions. Still needs a dedicated server with Server-Side Simulation, and FGN's frame / memory
+        /// guards still hold it back (GetKeepAliveState: active, covered, refused-frame, refused-memory, gone, off = Server-Side Simulation off
+        /// or not a dedicated server). Same id rules as the other overloads; end it with RemoveKeepAlive, or return null from <paramref name="where"/>.
+        /// </summary>
+        public static bool AddKeepAlive(string id, Func<Vector3?> where, bool pinned, bool exempt) => global::FiresGhettoNetworkMod.CompanionKeepAlive.Add(id, where, ZDOID.None, pinned, exempt);
 
         /// <summary>
         /// Server: keep a homestead's base loaded and fully live while no player is near (dedicated server, Server-Side Simulation,

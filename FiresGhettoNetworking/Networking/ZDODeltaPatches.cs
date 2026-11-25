@@ -200,7 +200,7 @@ namespace FiresGhettoNetworkMod
         [HarmonyPostfix]
         public static void ZDOPeer_ZDOSectorInvalidated_ForgetSnapshot(ZDOMan.ZDOPeer __instance, ZDO zdo)
         {
-            if (zdo == null || __instance.m_zdos.ContainsKey(zdo.m_uid)) return;
+            if (_peerSnapshots.Count == 0 || zdo == null || __instance.m_zdos.ContainsKey(zdo.m_uid)) return;   // 1.6.103 ([2ic] S4): the free "no snapshots" test before the dictionary lookup
             ForgetSnapshot(__instance, zdo.m_uid);
         }
 
@@ -226,6 +226,19 @@ namespace FiresGhettoNetworkMod
             if (now < _nextSnapshotSweepTime) return;
             _nextSnapshotSweepTime = now + SnapshotSweepIntervalSec;
             foreach (var peerMap in _peerSnapshots.Values) ForgetSnapshotsPastDeltaWindow(peerMap, now);
+        }
+
+        /// <summary>
+        /// 1.6.98: "Enable ZDO Delta Compression" flipped live. Turned on, no (peer, object) has a snapshot, so TryWriteDelta returns
+        /// false and every first send is a whole keyframe. Turned off, nothing older than the flip is kept: whole vanilla objects went out
+        /// meanwhile, so a later turn-on must not build a delta on a snapshot from before.
+        /// </summary>
+        internal static void ForgetAllSnapshots()
+        {
+            foreach (var peerMap in _peerSnapshots.Values)
+                foreach (var snap in peerMap.Values) Recycle(snap);
+            _peerSnapshots.Clear();
+            _pendingKeyframe = false;
         }
 
         internal static int SnapshotCountFor(long peerUid)

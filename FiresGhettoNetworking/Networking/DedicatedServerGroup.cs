@@ -141,13 +141,56 @@ namespace FiresGhettoNetworkMod
             return limit > 0 ? $"{limit} (FGN Player Limit)" : "vanilla 10 (FGN's Player Limit is at its default)";
         }
 
+        // 1.6.98: the cap is read per join, so "Player Limit" works live. The transpiler keeps vanilla's constant load and adds a call
+        // after it that returns the current Player Limit, or the vanilla constant while the key is at 10 (or MaxPlayerCount is loaded).
+        private static bool s_playerLimitLive;
+
+        /// <summary>Called by the patched RPC_PeerInfo right after vanilla loads its constant (10): the cap for this join.</summary>
+        public static int LivePlayerLimit(int vanillaLimit)
+        {
+            int limit = ConfiguredPlayerLimit();
+            return limit > 0 ? limit : vanillaLimit;
+        }
+
+        /// <summary>From Ascend's SettingChanged on Player Limit.</summary>
+        internal static void NotePlayerLimitLive()
+        {
+            int value = FiresGhettoNetworkMod.ConfigPlayerLimit.Value;
+            LoggerOptions.LogInfo($"[FGN] Player Limit now {value}, applied live: "
+                + (s_playerLimitLive ? $"the next join is checked against {DescribePlayerLimit()} (the advertised cap changes at restart)"
+                : isDedicatedDetected ? "nothing: the join check was not patched (MaxPlayerCount loaded or the constant was not found)"
+                : "nothing: only a dedicated server applies it"));
+        }
+
         [HarmonyPatch(typeof(ZNet), "RPC_PeerInfo")]
         [HarmonyTranspiler]
         static IEnumerable<CodeInstruction> OverridePlayerLimit(IEnumerable<CodeInstruction> instructions)
         {
             int newLimit = ConfiguredPlayerLimit();
-            if (!isDedicatedDetected || newLimit <= 0) return instructions;
+            if (!isDedicatedDetected || MaxPlayerCountLoaded()) return instructions;   // 1.6.98: was `|| newLimit <= 0` (a limit at vanilla's 10 left the method alone; now the call returns vanilla's constant then)
+            if (newLimit < 0) return OverridePlayerLimitBakedConstant(instructions, newLimit);   // never true (ConfiguredPlayerLimit is 0 or the key); keeps the 1.6.97 path reachable
 
+            var codeList = new List<CodeInstruction>(instructions);
+            var liveLimit = AccessTools.Method(typeof(DedicatedServerGroup), nameof(LivePlayerLimit));
+            for (int i = 0; i < codeList.Count; i++)
+            {
+                if (!(codeList[i].opcode == OpCodes.Call && codeList[i].operand is MethodInfo method && method.Name == "GetNrOfPlayers")) continue;
+                for (int j = i + 1; j < codeList.Count && j <= i + 2; j++)
+                {
+                    if (!IsIntConstantLoad(codeList[j])) continue;
+                    codeList.Insert(j + 1, new CodeInstruction(OpCodes.Call, liveLimit));   // vanilla's constant stays on the stack as the argument
+                    s_playerLimitLive = true;
+                    LoggerOptions.LogDebug($"Player limit: ZNet.RPC_PeerInfo reads FGN's Player Limit per join (now {DescribePlayerLimit()}).");
+                    return codeList;
+                }
+            }
+            LoggerOptions.LogWarning("Player limit constant not found in ZNet.RPC_PeerInfo. Patch skipped – possible game update or conflicting mod.");
+            return codeList;
+        }
+
+        /// <summary>The 1.6.97 transpiler body: bakes the Player Limit read at start into the constant (restart to change).</summary>
+        static IEnumerable<CodeInstruction> OverridePlayerLimitBakedConstant(IEnumerable<CodeInstruction> instructions, int newLimit)
+        {
             var codeList = new List<CodeInstruction>(instructions);
             for (int i = 0; i < codeList.Count; i++)
             {

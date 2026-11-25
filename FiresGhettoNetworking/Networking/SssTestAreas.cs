@@ -15,8 +15,6 @@ namespace FiresGhettoNetworkMod
         private const string ReplyRpc = "FGN_SssAreasReply";
         private const int MaxAreas = 32;
         private const int MinSpacingZones = 5;
-        private const int SectorGridWidth = 512;
-        private const int SectorGridOffset = 256;
         private const float ReminderIntervalSec = 60f;
 
         private static readonly List<Vector3> s_points = new List<Vector3>();
@@ -106,8 +104,13 @@ namespace FiresGhettoNetworkMod
             for (int index = 0; index < sectors.Length; index++)
                 if (sectors[index] != null && sectors[index].Count > 0) counts.Add(new KeyValuePair<int, int>(index, sectors[index].Count));
             counts.Sort((a, b) => b.Value.CompareTo(a.Value));
+            // The grid is square; vanilla is 512 x 512 centred on 0, a mod like Expand World Size makes it wider.
+            // ZDOMan's own m_width is what it sized the array from (vanilla ZDOMan .ctor / ResetSectorArray); sqrt is only a fallback.
+            int gridWidth = ZDOMan.instance.m_width;
+            if (gridWidth <= 0 || (long)gridWidth * gridWidth != sectors.Length) gridWidth = (int)Math.Round(Math.Sqrt(sectors.Length));
+            int gridOffset = gridWidth / 2;
             foreach (var entry in counts)
-                yield return new Vector2s(entry.Key % SectorGridWidth - SectorGridOffset, entry.Key / SectorGridWidth - SectorGridOffset);
+                yield return new Vector2s(entry.Key % gridWidth - gridOffset, entry.Key / gridWidth - gridOffset);
         }
 
         private static bool TooClose(Vector2s zone, List<Vector2s> taken)

@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod
 {
@@ -41,27 +42,31 @@ namespace FiresGhettoNetworkMod
             s_watch[__instance] = new Watch { Rev = nview.GetZDO().DataRevision, Drawn = __instance.GetStack(), Until = Time.time + WatchSeconds };
         }
 
+        private static ProfilerMarker s_pm_FeastTick; private static bool s_pm_FeastTick_ok;
         [HarmonyPatch(typeof(ZNet), "Update"), HarmonyPostfix]
         private static void Tick()
         {
-            if (s_watch.Count == 0) return;   // inert unless a feast was eaten from nearby
-            float now = Time.time;
-            s_done.Clear();
-            foreach (var kv in s_watch)
+            using (FgnPm.Auto(ref s_pm_FeastTick, ref s_pm_FeastTick_ok, "FGN FeastRedraw.Tick"))
             {
-                Feast f = kv.Key; Watch w = kv.Value;
-                var nview = f != null ? f.GetComponent<ZNetView>() : null;
-                if (nview == null || !nview.IsValid()) { s_done.Add(f); continue; }
-                if (nview.GetZDO().DataRevision != w.Rev)
+                if (s_watch.Count == 0) return;   // inert unless a feast was eaten from nearby
+                float now = Time.time;
+                s_done.Clear();
+                foreach (var kv in s_watch)
                 {
-                    int stack = f.GetStack();
-                    f.UpdateVisual();
-                    if (stack != w.Drawn) { s_fixed++; Proof(f, w.Drawn, stack); } else s_same++;
-                    s_done.Add(f);
+                    Feast f = kv.Key; Watch w = kv.Value;
+                    var nview = f != null ? f.GetComponent<ZNetView>() : null;
+                    if (nview == null || !nview.IsValid()) { s_done.Add(f); continue; }
+                    if (nview.GetZDO().DataRevision != w.Rev)
+                    {
+                        int stack = f.GetStack();
+                        f.UpdateVisual();
+                        if (stack != w.Drawn) { s_fixed++; Proof(f, w.Drawn, stack); } else s_same++;
+                        s_done.Add(f);
+                    }
+                    else if (now > w.Until) s_done.Add(f);
                 }
-                else if (now > w.Until) s_done.Add(f);
+                foreach (var f in s_done) s_watch.Remove(f);
             }
-            foreach (var f in s_done) s_watch.Remove(f);
         }
 
         // ---- F5 test 'fgn_feast_eat_test [n]' (round K with [visual]): the local player eats n times (default 3) from the nearest feast

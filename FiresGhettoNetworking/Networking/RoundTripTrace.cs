@@ -431,6 +431,7 @@ namespace FiresGhettoNetworkMod
 
         internal static void OnEchoStages(ZRpc rpc, ZPackage pkg)
         {
+            if (!HandshakeSafety.EchoAllowed(rpc, "echo stages")) return;   // 1.6.88 N31
             if (!ReadStagesKey(pkg, out long stamp)) return;
             ZNetPeer peer = ConnectionEcho.PeerOf(rpc);
             if (peer == null || !s_echoes.TryGetValue(peer, out EchoWindow window)) return;

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Reflection.Emit;
 using HarmonyLib;
 using UnityEngine;
+using Unity.Profiling;
 
 namespace FiresGhettoNetworkMod.AutoTune
 {
@@ -72,6 +73,7 @@ namespace FiresGhettoNetworkMod.AutoTune
         // ====================================================================
         //                    PRIMARY: TIME-BUDGET PREFIX
         // ====================================================================
+        private static ProfilerMarker s_pm_ZlpCreateObjects; private static bool s_pm_ZlpCreateObjects_ok;
         [HarmonyPatch(typeof(ZNetScene), "CreateObjects")]
         [HarmonyPrefix]
         public static bool CreateObjects_TimeBudgetPrefix(
@@ -79,28 +81,31 @@ namespace FiresGhettoNetworkMod.AutoTune
             List<ZDO> currentNearObjects,
             List<ZDO> currentDistantObjects)
         {
-            // Server: the dedicated server's CreateDestroyObjects path lives in ServerAuthorityPatches and calls
-            // __instance.CreateObjects; it gets its own budget (ServerCreate), not the client's.
-            // 1.6.5 (Fire 10-28): a game hosted from the client (local world / host-and-play) is a server but not dedicated;
-            // it used to fall to ServerCreate, which stands aside unless dedicated, so hosts never got the time slice.
-            // Now only a DEDICATED server takes ServerCreate; a local host takes the client time slice (its CreateObjects
-            // lists are built around its own player, like a joined client's).
-            bool dedicated;
-            try
+            using (FgnPm.Auto(ref s_pm_ZlpCreateObjects, ref s_pm_ZlpCreateObjects_ok, "FGN ZoneLoadPatches.CreateObjects_TimeBudgetPrefix"))
             {
-                bool server = ZNet.instance != null && ZNet.instance.IsServer();
-                dedicated = server && ZNet.instance.IsDedicated();
+                // Server: the dedicated server's CreateDestroyObjects path lives in ServerAuthorityPatches and calls
+                // __instance.CreateObjects; it gets its own budget (ServerCreate), not the client's.
+                // 1.6.5 (Fire 10-28): a game hosted from the client (local world / host-and-play) is a server but not dedicated;
+                // it used to fall to ServerCreate, which stands aside unless dedicated, so hosts never got the time slice.
+                // Now only a DEDICATED server takes ServerCreate; a local host takes the client time slice (its CreateObjects
+                // lists are built around its own player, like a joined client's).
+                bool dedicated;
+                try
+                {
+                    bool server = ZNet.instance != null && ZNet.instance.IsServer();
+                    dedicated = server && ZNet.instance.IsDedicated();
                 
-            }
-            catch
-            {
-                // ZNet.instance access failed — very early in startup. Defer to vanilla.
+                }
+                catch
+                {
+                    // ZNet.instance access failed — very early in startup. Defer to vanilla.
+                    return true;
+                }
+                if (dedicated)
+                    return ServerCreate(__instance, currentNearObjects, currentDistantObjects);
+                // 1.6.83 ([fgn], Fire 11-09 single-player split): client and local-host create pacing is EasyBakeMeshes' now; without EBM these run vanilla's pass
                 return true;
             }
-            if (dedicated)
-                return ServerCreate(__instance, currentNearObjects, currentDistantObjects);
-            // 1.6.83 ([fgn], Fire 11-09 single-player split): client and local-host create pacing is EasyBakeMeshes' now; without EBM these run vanilla's pass
-            return true;
         }
 
         // Vanilla's InLoadingScreen() is true whenever there is no local player, so a dedicated server always takes the
@@ -152,7 +157,8 @@ namespace FiresGhettoNetworkMod.AutoTune
 
             s_peerPositions.Clear();
             foreach (ZNetPeer peer in ZNet.instance.GetConnectedPeers()) s_peerPositions.Add(peer.m_refPos);
-            long budgetTicks = (long)budgetMs * Stopwatch.Frequency / 1000L;
+            // 1.6.85 (row 22): essential work under the shared pool; the key stays the maximum
+            long budgetTicks = (long)(UnityEngine.Mathf.Max(budgetMs, global::FiresGhettoNetworkMod.FrameHeadroom.Take("servercreates", budgetMs)) * Stopwatch.Frequency / 1000.0);
             int created = 0;
             try
             {
@@ -189,6 +195,7 @@ namespace FiresGhettoNetworkMod.AutoTune
                         if (TimedCreate(scene, zdo, sw) != null) created++;
                     }
                 }
+                global::FiresGhettoNetworkMod.FrameHeadroom.Used("servercreates", sw.ElapsedTicks);   // 1.6.85 (row 22)
             }
             catch (Exception ex)
             {
@@ -321,12 +328,32 @@ namespace FiresGhettoNetworkMod.AutoTune
             {
                 // Harmony re-runs every transpiler of a method when ANY mod patches/unpatches it, so a re-run's stack names the
                 // mod that touched CreateObjects.
-                LoggerOptions.LogDebug($"[AutoTune] ZoneLoadBatch: transpiler re-run #{s_transpilerRuns} (another mod patched/unpatched ZNetScene.CreateObjects); stack:\n{Environment.StackTrace}");
+                LoggerOptions.LogDebug($"[AutoTune] ZoneLoadBatch: transpiler re-run #{s_transpilerRuns} (another mod patched/unpatched ZNetScene.CreateObjects; caller: {PatchCaller()})");   // 1.6.95: one line, no stack dump (exception sweeps)
             }
 
             return code;
         }
 
+        // 1.6.95: the first stack frame outside Harmony / MonoMod / this mod / the runtime / the game = the mod whose patch call re-ran our transpiler
+        private static string PatchCaller()
+        {
+            try
+            {
+                var frames = new System.Diagnostics.StackTrace(1, false).GetFrames();
+                if (frames == null) return "unknown";
+                var self = typeof(ZoneLoadPatches).Assembly;
+                foreach (var fr in frames)
+                {
+                    var m = fr.GetMethod(); var t = m?.DeclaringType; if (t == null) continue;
+                    var a = t.Assembly; if (a == self) continue;
+                    string n = a.GetName().Name;
+                    if (n.StartsWith("0Harmony") || n.StartsWith("MonoMod") || n.StartsWith("HarmonyX") || n == "mscorlib" || n.StartsWith("System") || n.StartsWith("Unity") || n.StartsWith("assembly_") || n.StartsWith("BepInEx")) continue;
+                    return $"{n}: {t.Name}.{m.Name}";
+                }
+                return "BepInEx / Harmony only";
+            }
+            catch { return "unknown"; }
+        }
         private static bool IsStLocZero(CodeInstruction inst)
         {
             if (inst.opcode == OpCodes.Stloc_0) return true;

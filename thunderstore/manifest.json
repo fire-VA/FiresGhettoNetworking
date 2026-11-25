@@ -1,9 +1,9 @@
 {
     "name": "FiresGhettoNetworking",
-    "version_number": "1.6.84",
+    "version_number": "1.6.109",
     "website_url": "https://github.com/fire-VA/FiresGhettoNetworking",
     "description": "Smoother Valheim multiplayer: compression, auto-tuned send rates, optional server-side simulation, and no lost or duplicated smelter/kiln items on servers. Works server-only or on both.",
     "dependencies": [
-        "denikson-BepInExPack_Valheim-5.4.2350"
+        "denikson-BepInExPack_Valheim-5.4.2360"
     ]
 }
